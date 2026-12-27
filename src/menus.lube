@@ -1,0 +1,90 @@
+// menus.lube - Native macOS Menu Bar Structure for Lube Post (1:1 Postman Desktop Menus)
+
+fn build_native_menus(): List {
+  return [
+    {
+      title: "Lube Post",
+      items: [
+        {label: "About Lube Post", command: "app.about"},
+        {separator: true},
+        {label: "Settings...", command: "app.settings", key: ",", mods: ["cmd"]},
+        {separator: true},
+        {label: "Hide Lube Post", selector: "hide:", key: "h", mods: ["cmd"]},
+        {label: "Hide Others", selector: "hideOtherApplications:", key: "h", mods: ["cmd", "alt"]},
+        {label: "Show All", selector: "unhideAllApplications:"},
+        {separator: true},
+        {label: "Quit Lube Post", command: "app.quit", key: "q", mods: ["cmd"]}
+      ]
+    },
+    {
+      title: "File",
+      items: [
+        {label: "New...", command: "file.newModal", key: "n", mods: ["cmd"]},
+        {label: "New HTTP Request", command: "tab.newHttp", key: "t", mods: ["cmd"]},
+        {label: "New GraphQL Request", command: "tab.newGraphql"},
+        {label: "New WebSocket Request", command: "tab.newWebsocket"},
+        {label: "New SSE Stream", command: "tab.newSse"},
+        {label: "New gRPC Request", command: "tab.newGrpc"},
+        {separator: true},
+        {label: "Import...", command: "file.import", key: "o", mods: ["cmd"]},
+        {label: "Export Active Collection...", command: "file.exportCollection", key: "e", mods: ["cmd", "shift"]},
+        {separator: true},
+        {label: "Save Request", command: "req.save", key: "s", mods: ["cmd"]},
+        {label: "Send Request", command: "req.send", key: "enter", mods: ["cmd"]},
+        {separator: true},
+        {label: "Close Tab", command: "tab.close", key: "w", mods: ["cmd"]},
+        {label: "Close Window", command: "window.close", key: "w", mods: ["cmd", "shift"]}
+      ]
+    },
+    {
+      title: "Edit",
+      items: [
+        {label: "Undo", selector: "undo:", key: "z", mods: ["cmd"]},
+        {label: "Redo", selector: "redo:", key: "z", mods: ["cmd", "shift"]},
+        {separator: true},
+        {label: "Cut", selector: "cut:", key: "x", mods: ["cmd"]},
+        {label: "Copy", selector: "copy:", key: "c", mods: ["cmd"]},
+        {label: "Paste", selector: "paste:", key: "v", mods: ["cmd"]},
+        {label: "Select All", selector: "selectAll:", key: "a", mods: ["cmd"]},
+        {separator: true},
+        {label: "Paste cURL as Request", command: "file.pasteCurl", key: "v", mods: ["cmd", "shift"]},
+        {label: "Beautify Body", command: "req.beautify", key: "b", mods: ["cmd"]}
+      ]
+    },
+    {
+      title: "View",
+      items: [
+        {label: "Search Workbench", command: "view.search", key: "k", mods: ["cmd"]},
+        {label: "Toggle Left Sidebar", command: "view.toggleSidebar", key: "\\", mods: ["cmd"]},
+        {label: "Toggle Two-Pane Layout", command: "view.toggleLayout", key: "l", mods: ["cmd", "alt"]},
+        {label: "Toggle Code Snippets", command: "view.toggleCodegen"},
+        {label: "Toggle Postman Console", command: "view.toggleConsole", key: "c", mods: ["cmd", "alt"]},
+        {separator: true},
+        {label: "Collection Runner", command: "view.runner", key: "r", mods: ["cmd", "shift"]},
+        {label: "Cookie Manager", command: "view.cookies"},
+        {label: "Local Vault", command: "view.vault"},
+        {separator: true},
+        {label: "Toggle Dark / Light Theme", command: "view.toggleTheme"},
+        {label: "Reload UI", command: "view.reload", key: "r", mods: ["cmd"]}
+      ]
+    },
+    {
+      title: "Window",
+      items: [
+        {label: "Minimize", command: "window.minimize", key: "m", mods: ["cmd"]},
+        {label: "Zoom", command: "window.zoom"},
+        {label: "Toggle Full Screen", command: "window.fullscreen", key: "f", mods: ["cmd", "ctrl"]},
+        {separator: true},
+        {label: "Bring All to Front", command: "window.front"}
+      ]
+    },
+    {
+      title: "Help",
+      items: [
+        {label: "API Documentation Viewer", command: "view.docs"},
+        {label: "Keyboard Shortcuts", command: "app.shortcuts", key: "/", mods: ["cmd"]},
+        {label: "Lube Post on lubecode.org", command: "help.website"}
+      ]
+    }
+  ]
+}

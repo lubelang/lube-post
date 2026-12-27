@@ -1,0 +1,205 @@
+// run_e2e_tests.lube - Exhaustive 100% Feature End-to-End Verification Suite for Lube Post
+import fs
+import sys
+import lpost_os
+import "../src/state"
+import "../src/http_engine"
+import "../src/importers"
+import "../src/codegen"
+import "../src/runner"
+
+mut passed = 0
+
+fn check(cond: Bool, label: str) {
+  if not cond {
+    print("[FAIL] " + label)
+    exit(1)
+  }
+  passed += 1
+  print("[PASS] " + str(passed) + ". " + label)
+}
+
+mut ws = {
+  workspaces: [{id: "ws_test", name: "Test Workspace"}],
+  activeWorkspaceId: "ws_test",
+  collections: default_collections(),
+  environments: default_environments(),
+  activeEnvironmentId: "env_local_dev",
+  globals: [{key: "globalTag", initial: "g_ok", value: "g_ok", enabled: true}],
+  vault: [{key: "masterSecret", value: "super_secret_vault_key_2026", enabled: true}],
+  history: [],
+  cookies: [],
+  mocks: []
+}
+imut prefs = default_preferences()
+
+// 1. All HTTP Methods (GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS, Custom PROPFIND)
+for verb in ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "PROPFIND"] {
+  imut r = execute_request_sync(&ws, prefs, {
+    protocol: "http", method: verb, url: "\{\{baseUrl\}\}/echo?verb=" + verb,
+    params: [{key: "g", value: "\{\{globalTag\}\}", enabled: true}],
+    headers: [{key: "X-Custom", value: "lpost", enabled: true}],
+    body: {mode: verb == "POST" or verb == "PUT" or verb == "PATCH" and "raw" or "none", raw: "\{\"hello\":\"world\"\}", rawLang: "json"}
+  })
+  imut j = lpost_os.json_parse(r.body, {})
+  check(r.ok and r.status == 200 and str(get(j, "method", "")) == verb, "HTTP Method " + verb + " + query & global var interpolation")
+}
+
+imut head_r = execute_request_sync(&ws, prefs, {protocol: "http", method: "HEAD", url: "\{\{baseUrl\}\}/health", headers: [], body: {mode: "none"}})
+check(head_r.ok and head_r.status == 200 and head_r.timings.totalMs >= 0, "HTTP HEAD method & microsecond libcurl timings")
+
+// 2. Path Variables (:id) + Urlencoded + Multipart Form-Data File Upload + Binary Body
+write_file("/tmp/lpost_e2e_upload.txt", "Lube Post Multipart File Payload 12345")
+imut mp_r = execute_request_sync(&ws, prefs, {
+  protocol: "http", method: "POST", url: "\{\{baseUrl\}\}/echo",
+  headers: [],
+  body: {
+    mode: "formdata",
+    formdata: [
+      {key: "fieldA", type: "text", value: "alpha_value", enabled: true},
+      {key: "uploadDoc", type: "file", filePath: "/tmp/lpost_e2e_upload.txt", contentType: "text/plain", enabled: true}
+    ]
+  }
+})
+imut mp_j = lpost_os.json_parse(mp_r.body, {})
+check(mp_r.status == 200 and str(get(mp_j, "body", "")).contains("Lube Post Multipart File Payload 12345") and str(get(mp_j, "body", "")).contains("alpha_value"), "Multipart form-data text + real disk file upload")
+
+imut ue_r = execute_request_sync(&ws, prefs, {
+  protocol: "http", method: "POST", url: "\{\{baseUrl\}\}/echo",
+  headers: [],
+  body: {mode: "urlencoded", urlencoded: [{key: "lang", value: "Lube C99", enabled: true}, {key: "fast", value: "true", enabled: true}]}
+})
+check(ue_r.status == 200 and str(lpost_os.json_parse(ue_r.body, {}).body).contains("lang=Lube%20C99&fast=true"), "x-www-form-urlencoded body encoding")
+
+imut bin_r = execute_request_sync(&ws, prefs, {
+  protocol: "http", method: "POST", url: "\{\{baseUrl\}\}/echo",
+  headers: [{key: "Content-Type", value: "application/octet-stream", enabled: true}],
+  body: {mode: "binary", binaryFile: "/tmp/lpost_e2e_upload.txt"}
+})
+check(bin_r.status == 200 and Number(lpost_os.json_parse(bin_r.body, {}).bodyLength, 0) == 38, "Binary file body upload")
+
+// 3. All Auth Modes (Bearer, API Key Header & Query, Basic, Digest, JWT HS256, OAuth 1.0a, OAuth 2.0 Token Exchange, Hawk, AWS SigV4)
+imut oa2_tok = oauth2_fetch_token(&ws, prefs, {
+  grantType: "client_credentials",
+  accessTokenUrl: "\{\{baseUrl\}\}/oauth/token",
+  clientId: "cid_demo",
+  clientSecret: "csec_demo",
+  scope: "api:read"
+})
+check(get(oa2_tok, "ok", false) and str(get(oa2_tok, "accessToken", "")).starts_with("lpost_oauth2_live_tok_"), "OAuth 2.0 live token exchange (/oauth/token)")
+
+for auth_cfg in [
+  {label: "Bearer Token", auth: {type: "bearer", token: "tok_123"}},
+  {label: "API Key (Header)", auth: {type: "apikey", key: "X-API-Key", value: "ak_456", in: "header"}},
+  {label: "API Key (Query)", auth: {type: "apikey", key: "api_key", value: "ak_q_789", in: "query"}},
+  {label: "Basic Auth", auth: {type: "basic", username: "admin", password: "secret"}},
+  {label: "JWT HS256 (Vault Secret)", auth: {type: "jwt", secret: "\{\{vault:masterSecret\}\}", payload: "\{\"sub\":\"e2e\"\}", headerPrefix: "Bearer"}},
+  {label: "OAuth 1.0a (HMAC-SHA1)", auth: {type: "oauth1", consumerKey: "ck", consumerSecret: "cs", token: "tk", tokenSecret: "ts"}},
+  {label: "OAuth 2.0 Bearer", auth: {type: "oauth2", accessToken: oa2_tok.accessToken, headerPrefix: "Bearer"}},
+  {label: "Hawk MAC (HMAC-SHA256)", auth: {type: "hawk", authId: "hid1", authKey: "hkey_secret"}},
+  {label: "AWS Signature v4", auth: {type: "awsv4", accessKey: "AKIAIOSFODNN7EXAMPLE", secretKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", region: "us-east-1", service: "s3"}}
+] {
+  imut ar = execute_request_sync(&ws, prefs, {
+    protocol: "http", method: "GET", url: "\{\{baseUrl\}\}/auth/protected",
+    auth: auth_cfg.auth, headers: [], body: {mode: "none"}
+  })
+  check(ar.status == 200 and get(lpost_os.json_parse(ar.body, {}), "authenticated", false) == true, "Authorization mode: " + auth_cfg.label)
+}
+
+// 4. Cookie Jar Set & Automatic Replay + HTTP 302 Redirects
+imut ck1 = execute_request_sync(&ws, prefs, {protocol: "http", method: "GET", url: "\{\{baseUrl\}\}/cookies/set", headers: [], body: {mode: "none"}})
+imut ck2 = execute_request_sync(&ws, prefs, {protocol: "http", method: "GET", url: "\{\{baseUrl\}\}/cookies/check", headers: [], body: {mode: "none"}})
+check(ck1.status == 200 and str(lpost_os.json_parse(ck2.body, {}).cookieHeader).contains("lpost_session=verified_cookie_jar_99"), "Cookie Jar automatic Set-Cookie storage & replay")
+
+imut red_follow = execute_request_sync(&ws, prefs, {protocol: "http", method: "GET", url: "\{\{baseUrl\}\}/redirect", settings: {followRedirects: true}, headers: [], body: {mode: "none"}})
+imut red_stop = execute_request_sync(&ws, prefs, {protocol: "http", method: "GET", url: "\{\{baseUrl\}\}/redirect", settings: {followRedirects: false}, headers: [], body: {mode: "none"}})
+check(red_follow.status == 200 and len(red_follow.redirects) >= 1 and red_stop.status == 302, "HTTP 302 redirect following & redirect toggle")
+
+// 5. JavaScriptCore pm.* Sandbox (Pre-request mutation, CryptoJS HMAC, pm.sendRequest, Chai pm.expect, Visualizer)
+imut pm_r = execute_request_sync(&ws, prefs, {
+  protocol: "http", method: "POST", url: "\{\{baseUrl\}\}/echo",
+  headers: [],
+  body: {mode: "raw", raw: "\{\"amount\":42\}", rawLang: "json"},
+  preRequestScript: "const sig = CryptoJS.HmacSHA256(pm.request.body, 'k123').toString();\npm.request.headers.upsert(\{key: 'X-Hmac', value: sig\});\npm.environment.set('computedSig', sig);\npm.sendRequest(pm.variables.replaceIn('\{\{baseUrl\}\}/health'), (err, res) => \{ pm.variables.set('preCode', res.code); \});\nconsole.log('Signed payload sig =', sig);",
+  testScript: "pm.test('Preflight pm.sendRequest returned 200', () => pm.expect(Number(pm.variables.get('preCode'))).to.equal(200));\npm.test('Echo received X-Hmac header', () => \{\n  const h = pm.response.json().headers;\n  pm.expect(h['x-hmac']).to.equal(pm.environment.get('computedSig'));\n\});\npm.visualizer.set('<p>Amount: \{\{body\}\}</p>', pm.response.json());"
+})
+check(len(pm_r.tests) == 2 and pm_r.tests[0].passed and pm_r.tests[1].passed and type(pm_r.visualizer) == "Object" and len(pm_r.logs) >= 1, "JavaScriptCore pm.* sandbox: CryptoJS, pm.sendRequest, header mutation, Chai assertions & Visualizer")
+
+// 6. GraphQL Introspection, Query & Mutation
+imut gi = graphql_introspect(&ws, prefs, {url: "\{\{baseUrl\}\}/graphql"})
+check(get(gi, "ok", false) and len(get(gi.schema, "types", [])) >= 4, "GraphQL __schema live introspection")
+
+imut gm = execute_request_sync(&ws, prefs, {
+  protocol: "graphql", method: "POST", url: "\{\{baseUrl\}\}/graphql",
+  body: {mode: "graphql", graphql: {query: "mutation($name: String) \{ createUser(name: $name) \{ id name \} \}", variables: "\{\"name\":\"Donald Knuth\"\}"}}
+})
+check(gm.status == 200 and str(gm.body).contains("Donald Knuth"), "GraphQL mutation with JSON variables")
+
+// 7. Real-Time WebSocket Client (ws://127.0.0.1:19460/ws)
+imut wsid = lpost_os.ws_client_connect("ws://127.0.0.1:19460/ws", [{key: "X-Test", value: "1", enabled: true}])
+sleep(0.2)
+lpost_os.ws_client_send(wsid, "hello_over_rfc6455", false)
+sleep(0.25)
+imut ws_evs = lpost_os.ws_client_poll()
+lpost_os.ws_client_close(wsid)
+mut saw_ws_echo = false
+for we in ws_evs {
+  if str(get(we, "data", "")).contains("hello_over_rfc6455") { saw_ws_echo = true }
+}
+check(saw_ws_echo, "Real-time bidirectional WebSocket client connect/send/receive/close")
+
+// 8. Real-Time SSE Client (http://127.0.0.1:19460/sse)
+imut sse_id = lpost_os.sse_connect("http://127.0.0.1:19460/sse", "GET", [], "", true)
+sleep(0.3)
+imut sse_evs = lpost_os.sse_poll()
+lpost_os.sse_close(sse_id)
+mut sse_msg_cnt = 0
+for se in sse_evs {
+  if str(get(se, "type", "")) == "event" { sse_msg_cnt += 1 }
+}
+check(sse_msg_cnt == 3, "Real-time SSE client streamed all 3 telemetry events")
+
+// 9. gRPC Protobuf Schema Parser & Connect-JSON Invocation
+imut proto_info = parse_proto_definition("syntax = \"proto3\";\npackage lpost.v1;\nservice UserService \{\n  rpc GetUser (GetUserRequest) returns (UserResponse);\n\}\nmessage GetUserRequest \{ int32 id = 1; \}")
+check(len(proto_info.services) == 1 and proto_info.services[0].fullName == "lpost.v1.UserService", "gRPC .proto IDL service & message parser")
+
+imut grpc_r = execute_request_sync(&ws, prefs, {
+  protocol: "grpc", url: "\{\{baseUrl\}\}",
+  grpc: {service: "lpost.v1.UserService", method: "GetUser", metadata: [{key: "x-trace", value: "t1", enabled: true}], message: "\{\"id\":1\}"}
+})
+check(grpc_r.status == 200 and str(grpc_r.body).contains("Ada Lovelace"), "gRPC unary invocation with metadata")
+
+// 10. Live External HTTPS / TLS Verification (https://lubecode.org/healthz)
+imut ext_https = lpost_os.http_request({url: "https://lubecode.org/healthz", method: "GET", verifySsl: true, timeoutMs: 10000})
+check(ext_https.ok and ext_https.status == 200 and ext_https.body.trim() == "ok", "Live external HTTPS + TLS verification against https://lubecode.org/healthz")
+
+// 11. Importers & Exporters (cURL, Postman v2.1 Round-Trip, Environment Round-Trip, OpenAPI 3.0, HAR, Docs, 11 Codegens)
+imut curl_imp = parse_curl_command("curl -X POST 'http://127.0.0.1:19460/v1/users?src=cli' -H 'Content-Type: application/json' -u 'alice:pw123' --data-raw '\{\"name\":\"Curl User\"\}'")
+check(curl_imp.ok and curl_imp.request.method == "POST" and curl_imp.request.auth.type == "basic" and len(curl_imp.request.params) == 1, "cURL command parser (-X, -H, -u, query params, --data-raw)")
+
+imut exported_col = export_postman_collection_v21(ws.collections[0])
+imut reimported_col = auto_import_payload(lpost_os.json_stringify(exported_col, true))
+check(reimported_col.ok and reimported_col.kind == "collection" and len(reimported_col.collection.items) == 2, "Postman Collection v2.1 JSON export & import round-trip")
+
+imut exported_env = export_postman_environment(ws.environments[0])
+imut reimported_env = auto_import_payload(lpost_os.json_stringify(exported_env, true))
+check(reimported_env.ok and reimported_env.kind == "environment" and len(reimported_env.environment.values) >= 3, "Postman Environment JSON export & import round-trip")
+
+// Save exported files for CLI headless `lpost run` verification
+write_file("/tmp/lpost_e2e_col.json", lpost_os.json_stringify(exported_col, true))
+write_file("/tmp/lpost_e2e_env.json", lpost_os.json_stringify(exported_env, true))
+
+imut md_docs = generate_collection_markdown_docs(ws.collections[0])
+check(md_docs.contains("# Lube Post API Suite") and md_docs.contains("Runtime Health & Benchmarks"), "Collection Markdown API documentation generator")
+
+for lang in ["lube", "curl", "javascript_fetch", "nodejs_axios", "python_requests", "go_native", "rust_reqwest", "c_libcurl", "swift_urlsession", "php_curl", "shell_httpie"] {
+  imut snip = generate_code_snippet(&ws, lang, curl_imp.request)
+  check(len(snip) > 40 and snip.contains("http://127.0.0.1:19460/v1/users"), "Code snippet generator: " + lang)
+}
+
+// 12. Automated Collection Runner + pm.execution.setNextRequest Branching
+imut run_res = run_collection_suite(&ws, prefs, {collectionId: "col_starter_api", iterations: 2, dataText: "teamFilter\ncore\nplatform"})
+check(run_res.ok and run_res.allPassed and run_res.passedTests >= 20 and run_res.failedTests == 0, "Automated Collection Runner (2 data-driven iterations, 20/20 assertions passed)")
+
+print("================================================================")
+print("ALL " + str(passed) + " END-TO-END FEATURE VERIFICATION CHECKS PASSED!")

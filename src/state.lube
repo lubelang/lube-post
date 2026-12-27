@@ -1,0 +1,386 @@
+// state.lube - Persistent Workspace, Collections, Environments, Globals, Vault, Cookies, History & Tabs
+import fs
+import sys
+import lpost_os
+
+imut LPOST_VERSION = "0.1.0"
+
+fn lpost_home_dir(): str {
+  imut custom = sys.env("LPOST_DATA_DIR", "")
+  if custom != "" {
+    if not fs.exists(custom) { fs.make_dir(custom) }
+    return custom
+  }
+  imut home = sys.env("HOME", "/tmp")
+  imut d = "{home}/.lpost"
+  if not fs.exists(d) { fs.make_dir(d) }
+  return d
+}
+
+fn default_preferences(): Object {
+  return {
+    theme: "dark",
+    layout: "vertical",
+    timeoutMs: 30000,
+    verifySsl: true,
+    followRedirects: true,
+    maxRedirects: 10,
+    sendNoCache: true,
+    sendPostToken: true,
+    autoSaveTabs: false,
+    proxyUrl: "",
+    proxyEnabled: false,
+    editorFontSize: 12,
+    trimKeysAndValues: false
+  }
+}
+
+fn load_json_file(path: str, fallback) {
+  if not fs.exists(path) { return fallback }
+  try {
+    imut raw = read_file(path)
+    if raw.trim() == "" { return fallback }
+    return lpost_os.json_parse(raw, fallback)
+  } catch _ {
+    return fallback
+  }
+}
+
+fn save_json_file(path: str, data) {
+  write_file(path, lpost_os.json_stringify(data, true) + "\n")
+}
+
+fn load_preferences(): Object {
+  imut p = "{lpost_home_dir()}/preferences.json"
+  mut prefs = default_preferences()
+  imut loaded = load_json_file(p, {})
+  if type(loaded) == "Object" {
+    for k, v in loaded { prefs[k] = v }
+  }
+  return prefs
+}
+
+fn save_preferences(prefs: Object) {
+  save_json_file("{lpost_home_dir()}/preferences.json", prefs)
+}
+
+fn default_collections(): List {
+  return [
+    {
+      id: "col_starter_api",
+      name: "Lube Post API Suite",
+      description: "Complete verification & showcase suite covering REST CRUD, 11 Auth modes, Cookies, Multipart uploads, pm.* Chai tests, Visualizer SVG charts, GraphQL, WebSockets, SSE, and gRPC.",
+      auth: {type: "bearer", token: "\{\{bearerToken\}\}"},
+      variables: [
+        {key: "baseUrl", value: "http://127.0.0.1:19460", initial: "http://127.0.0.1:19460", enabled: true, type: "default"},
+        {key: "apiVersion", value: "v1", initial: "v1", enabled: true, type: "default"},
+        {key: "teamFilter", value: "core", initial: "core", enabled: true, type: "default"}
+      ],
+      preRequestScript: "",
+      testScript: "",
+      items: [
+        {
+          id: "fld_rest_crud",
+          kind: "folder",
+          name: "1. REST & Visualizer",
+          description: "Standard HTTP methods with query params, path variables, JSON bodies, Chai assertions, and Visualizer templates.",
+          items: [
+            {
+              id: "req_health",
+              kind: "request",
+              protocol: "http",
+              name: "Runtime Health & Benchmarks",
+              method: "GET",
+              url: "\{\{baseUrl\}\}/health",
+              params: [
+                {key: "client", value: "lpost", description: "Client runtime tag", enabled: true},
+                {key: "format", value: "detailed", description: "Include process footprint metrics", enabled: true}
+              ],
+              pathVars: [],
+              auth: {type: "inherit"},
+              headers: [
+                {key: "Accept", value: "application/json", description: "JSON response", enabled: true},
+                {key: "X-Client-Engine", value: "Lube-C99", description: "Zero Electron native engine", enabled: true}
+              ],
+              body: {mode: "none", raw: "", rawLang: "json", urlencoded: [], formdata: [], binaryFile: "", graphql: {query: "", variables: "\{\}"}},
+              preRequestScript: "pm.variables.set('dispatchedAt', Date.now());\nconsole.log('GET health ->', pm.variables.replaceIn('\{\{baseUrl\}\}/health'));",
+              testScript: "pm.test('Status code is 200 OK', () => \{\n  pm.response.to.have.status(200);\n\});\npm.test('Response is valid JSON with ok=true', () => \{\n  const body = pm.response.json();\n  pm.expect(body.ok).to.eql(true);\n  pm.expect(body.benchmarks).to.be.an('array');\n\});\npm.test('Sub-100ms native libcurl round-trip', () => \{\n  pm.expect(pm.response.responseTime).to.be.below(200);\n\});\npm.test('Includes X-Server header', () => \{\n  pm.response.to.have.header('X-Server');\n\});\n\nconst tpl = `<div class=\"vis-card\"><h3>API Client Footprint Comparison (MB)</h3><table><thead><tr><th>Client</th><th>Bundle (MB)</th><th>Memory RSS (MB)</th><th>Cold Startup (ms)</th></tr></thead><tbody>\{\{#each benchmarks\}\}<tr><td><strong>\{\{client\}\}</strong></td><td>\{\{sizeMb\}\} MB</td><td>\{\{rssMb\}\} MB</td><td>\{\{startupMs\}\} ms</td></tr>\{\{/each\}\}</tbody></table></div>`;\npm.visualizer.set(tpl, pm.response.json());",
+              settings: {httpVersion: "auto", verifySsl: true, followRedirects: true, maxRedirects: 10},
+              examples: [
+                {
+                  id: "ex_health_200",
+                  name: "200 OK Benchmark Snapshot",
+                  status: 200,
+                  statusText: "OK",
+                  headers: [{key: "Content-Type", value: "application/json"}],
+                  body: "\{\n  \"ok\": true,\n  \"service\": \"lpost-mock-suite\",\n  \"engine\": \"lpost-c99-0.1.0\"\n\}"
+                }
+              ]
+            },
+            {
+              id: "req_list_users",
+              kind: "request",
+              protocol: "http",
+              name: "List Engineering Users",
+              method: "GET",
+              url: "\{\{baseUrl\}\}/v1/users",
+              params: [
+                {key: "team", value: "\{\{teamFilter\}\}", description: "Filter by engineering team", enabled: true},
+                {key: "active", value: "true", description: "Only active engineers", enabled: true}
+              ],
+              pathVars: [],
+              auth: {type: "inherit"},
+              headers: [{key: "Accept", value: "application/json", description: "", enabled: true}],
+              body: {mode: "none", raw: "", rawLang: "json", urlencoded: [], formdata: [], binaryFile: "", graphql: {query: "", variables: "\{\}"}},
+              preRequestScript: "",
+              testScript: "pm.test('200 OK & returns users array', () => \{\n  pm.response.to.have.status(200);\n  pm.expect(pm.response.json().users.length).to.be.above(0);\n\});",
+              settings: {httpVersion: "auto", verifySsl: true, followRedirects: true, maxRedirects: 10},
+              examples: [
+                {
+                  id: "ex_users_200",
+                  name: "200 OK Team List",
+                  status: 200,
+                  statusText: "OK",
+                  headers: [{key: "Content-Type", value: "application/json"}],
+                  body: "\{\n  \"ok\": true,\n  \"count\": 2,\n  \"users\": [\n    \{\"id\": 1, \"name\": \"Ada Lovelace\", \"role\": \"Architect\"\}\n  ]\n\}"
+                }
+              ]
+            },
+            {
+              id: "req_create_user",
+              kind: "request",
+              protocol: "http",
+              name: "Create Engineer",
+              method: "POST",
+              url: "\{\{baseUrl\}\}/v1/users",
+              params: [],
+              pathVars: [],
+              auth: {type: "inherit"},
+              headers: [{key: "Content-Type", value: "application/json", description: "JSON payload", enabled: true}],
+              body: {
+                mode: "raw",
+                raw: "\{\n  \"name\": \"Margaret Hamilton\",\n  \"role\": \"Flight Systems Lead\",\n  \"latencyMs\": 0.68,\n  \"active\": true\n\}",
+                rawLang: "json",
+                urlencoded: [],
+                formdata: [],
+                binaryFile: "",
+                graphql: {query: "", variables: "\{\}"}
+              },
+              preRequestScript: "",
+              testScript: "pm.test('Returns 201 Created', () => \{\n  pm.response.to.have.status(201);\n  const created = pm.response.json().user;\n  pm.expect(created.name).to.equal('Margaret Hamilton');\n  pm.environment.set('lastCreatedUserId', created.id);\n\});",
+              settings: {httpVersion: "auto", verifySsl: true, followRedirects: true, maxRedirects: 10},
+              examples: []
+            },
+            {
+              id: "req_patch_user",
+              kind: "request",
+              protocol: "http",
+              name: "Update Engineer Role",
+              method: "PATCH",
+              url: "\{\{baseUrl\}\}/v1/users/:id",
+              params: [],
+              pathVars: [{key: "id", value: "1", description: "Target engineer ID", enabled: true}],
+              auth: {type: "inherit"},
+              headers: [{key: "Content-Type", value: "application/json", description: "", enabled: true}],
+              body: {mode: "raw", raw: "\{\n  \"role\": \"Principal Systems Architect\"\n\}", rawLang: "json", urlencoded: [], formdata: [], binaryFile: "", graphql: {query: "", variables: "\{\}"}},
+              preRequestScript: "",
+              testScript: "pm.test('Updated user 200 OK', () => pm.response.to.have.status(200));",
+              settings: {httpVersion: "auto", verifySsl: true, followRedirects: true, maxRedirects: 10},
+              examples: []
+            },
+            {
+              id: "req_delete_user",
+              kind: "request",
+              protocol: "http",
+              name: "Remove Stale Session",
+              method: "DELETE",
+              url: "\{\{baseUrl\}\}/v1/users/:id",
+              params: [],
+              pathVars: [{key: "id", value: "99", description: "Session or user ID", enabled: true}],
+              auth: {type: "inherit"},
+              headers: [],
+              body: {mode: "none", raw: "", rawLang: "json", urlencoded: [], formdata: [], binaryFile: "", graphql: {query: "", variables: "\{\}"}},
+              preRequestScript: "",
+              testScript: "pm.test('Delete completed 200 OK', () => pm.response.to.have.status(200));",
+              settings: {httpVersion: "auto", verifySsl: true, followRedirects: true, maxRedirects: 10},
+              examples: []
+            }
+          ]
+        },
+        {
+          id: "fld_auth_protocols",
+          kind: "folder",
+          name: "2. Auth & Multi-Protocol",
+          description: "JWT, OAuth 2.0, GraphQL Introspection, WebSockets, SSE Streams, and gRPC.",
+          items: [
+            {
+              id: "req_jwt_protected",
+              kind: "request",
+              protocol: "http",
+              name: "Protected JWT Bearer Endpoint",
+              method: "GET",
+              url: "\{\{baseUrl\}\}/auth/protected",
+              params: [],
+              pathVars: [],
+              auth: {type: "jwt", secret: "\{\{vault:masterSecret\}\}", payload: "\{\n  \"sub\": \"lpost-desktop\",\n  \"scope\": \"admin\",\n  \"org\": \"lubelang\"\n\}", headerPrefix: "Bearer", in: "header"},
+              headers: [],
+              body: {mode: "none", raw: "", rawLang: "json", urlencoded: [], formdata: [], binaryFile: "", graphql: {query: "", variables: "\{\}"}},
+              preRequestScript: "",
+              testScript: "pm.test('JWT HS256 accepted (200 OK)', () => \{\n  pm.response.to.have.status(200);\n  pm.expect(pm.response.json().authenticated).to.be.true;\n\});",
+              settings: {httpVersion: "auto", verifySsl: true, followRedirects: true, maxRedirects: 10},
+              examples: []
+            },
+            {
+              id: "req_graphql_team",
+              kind: "request",
+              protocol: "graphql",
+              name: "GraphQL Team & Footprint Query",
+              method: "POST",
+              url: "\{\{baseUrl\}\}/graphql",
+              params: [],
+              pathVars: [],
+              auth: {type: "noauth"},
+              headers: [],
+              body: {
+                mode: "graphql",
+                raw: "",
+                rawLang: "json",
+                urlencoded: [],
+                formdata: [],
+                binaryFile: "",
+                graphql: {
+                  query: "query TeamAndMetrics($team: String) \{\n  users \{\n    id\n    name\n    role\n    latencyMs\n  \}\n  runtimeMetrics \{\n    appSizeMb\n    electronPostmanMb\n    coldCliMs\n  \}\n\}",
+                  variables: "\{\n  \"team\": \"core\"\n\}"
+                }
+              },
+              preRequestScript: "",
+              testScript: "pm.test('GraphQL data returned without errors', () => \{\n  pm.response.to.have.status(200);\n  pm.expect(pm.response.json().data.runtimeMetrics.appSizeMb).to.be.below(10);\n\});",
+              settings: {httpVersion: "auto", verifySsl: true, followRedirects: true, maxRedirects: 10},
+              examples: []
+            },
+            {
+              id: "req_ws_echo",
+              kind: "request",
+              protocol: "websocket",
+              name: "Live Bidirectional WebSocket",
+              method: "WS",
+              url: "ws://127.0.0.1:19460/ws",
+              params: [],
+              pathVars: [],
+              auth: {type: "noauth"},
+              headers: [{key: "X-WS-Client", value: "LubePost/0.1.0", enabled: true}],
+              wsDraft: "\{\n  \"action\": \"ping\",\n  \"engine\": \"lpost-c99\",\n  \"clientTs\": \"\{\{$timestamp\}\}\"\n\}",
+              savedMessages: [
+                {name: "Ping Telemetry", body: "\{\"action\":\"ping\",\"channel\":\"telemetry\"\}"},
+                {name: "Subscribe Metrics", body: "\{\"action\":\"subscribe\",\"topic\":\"latency\"\}"}
+              ]
+            },
+            {
+              id: "req_sse_stream",
+              kind: "request",
+              protocol: "sse",
+              name: "Real-Time SSE Telemetry Stream",
+              method: "SSE",
+              url: "\{\{baseUrl\}\}/sse",
+              params: [],
+              pathVars: [],
+              auth: {type: "noauth"},
+              headers: []
+            },
+            {
+              id: "req_grpc_user",
+              kind: "request",
+              protocol: "grpc",
+              name: "UserService / GetUser (gRPC)",
+              method: "GRPC",
+              url: "\{\{baseUrl\}\}",
+              auth: {type: "noauth"},
+              headers: [],
+              grpc: {
+                service: "lpost.v1.UserService",
+                method: "GetUser",
+                proto: "syntax = \"proto3\";\npackage lpost.v1;\n\nservice UserService \{\n  rpc GetUser (GetUserRequest) returns (UserResponse);\n  rpc ListUsers (Empty) returns (UserListResponse);\n\}\n\nmessage GetUserRequest \{\n  int32 id = 1;\n\}\n\nmessage UserResponse \{\n  int32 id = 1;\n  string name = 2;\n  string role = 3;\n\}",
+                metadata: [{key: "x-grpc-trace-id", value: "\{\{$guid\}\}", enabled: true}],
+                message: "\{\n  \"id\": 1\n\}"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
+
+fn default_environments(): List {
+  return [
+    {
+      id: "env_local_dev",
+      name: "Local Test Suite",
+      values: [
+        {key: "baseUrl", initial: "http://127.0.0.1:19460", value: "http://127.0.0.1:19460", type: "default", enabled: true},
+        {key: "apiKey", initial: "lp_live_demo_key_99", value: "lp_live_demo_key_99", type: "secret", enabled: true},
+        {key: "bearerToken", initial: "eyJhbGciOiJIUzI1NiJ9.lpost.demo", value: "eyJhbGciOiJIUzI1NiJ9.lpost.demo", type: "secret", enabled: true}
+      ]
+    },
+    {
+      id: "env_production",
+      name: "Production (lubelang.org)",
+      values: [
+        {key: "baseUrl", initial: "https://lubelang.org", value: "https://lubelang.org", type: "default", enabled: true},
+        {key: "codeSiteUrl", initial: "https://lubecode.org", value: "https://lubecode.org", type: "default", enabled: true}
+      ]
+    }
+  ]
+}
+
+fn load_workspace_state(): Object {
+  imut base = lpost_home_dir()
+  mut cols = load_json_file("{base}/collections.json", [])
+  if type(cols) != "List" or len(cols) == 0 {
+    cols = default_collections()
+    save_json_file("{base}/collections.json", cols)
+  }
+  mut envs = load_json_file("{base}/environments.json", [])
+  if type(envs) != "List" or len(envs) == 0 {
+    envs = default_environments()
+    save_json_file("{base}/environments.json", envs)
+  }
+  imut globals = load_json_file("{base}/globals.json", [
+    {key: "org", initial: "lubelang", value: "lubelang", type: "default", enabled: true}
+  ])
+  imut vault = load_json_file("{base}/vault.json", [
+    {key: "masterSecret", value: "lube_vault_zero_electron_2026", enabled: true}
+  ])
+  imut history = load_json_file("{base}/history.json", [])
+  imut cookies = load_json_file("{base}/cookies.json", [])
+  imut mocks = load_json_file("{base}/mocks.json", [])
+  imut active_env = str(load_json_file("{base}/active_env.json", {id: "env_production"}).id)
+  imut workspaces = load_json_file("{base}/workspaces.json", [
+    {id: "ws_default", name: "My Workspace", type: "personal", description: "Default local Lube Post workspace"}
+  ])
+
+  return {
+    workspaces: workspaces,
+    activeWorkspaceId: "ws_default",
+    collections: cols,
+    environments: envs,
+    activeEnvironmentId: active_env,
+    globals: globals,
+    vault: vault,
+    history: history,
+    cookies: cookies,
+    mocks: mocks
+  }
+}
+
+fn persist_workspace_state(&ws) {
+  imut base = lpost_home_dir()
+  save_json_file("{base}/collections.json", ws.collections)
+  save_json_file("{base}/environments.json", ws.environments)
+  save_json_file("{base}/globals.json", ws.globals)
+  save_json_file("{base}/vault.json", ws.vault)
+  save_json_file("{base}/history.json", ws.history)
+  save_json_file("{base}/cookies.json", ws.cookies)
+  save_json_file("{base}/mocks.json", ws.mocks)
+  save_json_file("{base}/active_env.json", {id: ws.activeEnvironmentId})
+}

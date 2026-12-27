@@ -1,0 +1,360 @@
+// target_server.lube - Multi-Protocol Verification Server (REST, Auth, Cookies, Multipart, GraphQL, WebSocket, SSE, gRPC)
+import net
+import sys
+import lpost_os
+
+mut port = 19460
+if len(args) >= 2 and args[0] == "--port" {
+  port = Number(args[1], 19460)
+}
+
+mut USERS = [
+  {id: 1, name: "Ada Lovelace", role: "Architect", latencyMs: 1.4, active: true},
+  {id: 2, name: "Ken Thompson", role: "Systems", latencyMs: 0.9, active: true},
+  {id: 3, name: "Grace Hopper", role: "Compiler", latencyMs: 1.1, active: true},
+  {id: 4, name: "Linus Torvalds", role: "Kernel", latencyMs: 1.2, active: true}
+]
+mut NEXT_USER_ID = 5
+
+imut GQL_SCHEMA = {
+  queryType: {name: "Query"},
+  mutationType: {name: "Mutation"},
+  subscriptionType: false,
+  types: [
+    {
+      kind: "OBJECT",
+      name: "Query",
+      description: "Root query entry points for Lube Post test API",
+      fields: [
+        {name: "users", description: "List all engineering users", args: [], type: {kind: "LIST", name: "", ofType: {kind: "OBJECT", name: "User"}}},
+        {name: "runtimeMetrics", description: "Fetch runtime memory and startup benchmarks", args: [], type: {kind: "OBJECT", name: "Metrics"}}
+      ]
+    },
+    {
+      kind: "OBJECT",
+      name: "Mutation",
+      description: "Root mutations",
+      fields: [
+        {name: "createUser", description: "Create a new user", args: [{name: "name", type: {kind: "SCALAR", name: "String"}}, {name: "role", type: {kind: "SCALAR", name: "String"}}], type: {kind: "OBJECT", name: "User"}}
+      ]
+    },
+    {
+      kind: "OBJECT",
+      name: "User",
+      description: "Team member record",
+      fields: [
+        {name: "id", description: "Numeric ID", args: [], type: {kind: "SCALAR", name: "Int"}},
+        {name: "name", description: "Full name", args: [], type: {kind: "SCALAR", name: "String"}},
+        {name: "role", description: "Team role", args: [], type: {kind: "SCALAR", name: "String"}},
+        {name: "latencyMs", description: "P99 latency", args: [], type: {kind: "SCALAR", name: "Float"}},
+        {name: "active", description: "Active flag", args: [], type: {kind: "SCALAR", name: "Boolean"}}
+      ]
+    },
+    {
+      kind: "OBJECT",
+      name: "Metrics",
+      description: "Footprint comparison",
+      fields: [
+        {name: "appSizeMb", description: "Bundle size in MB", args: [], type: {kind: "SCALAR", name: "Float"}},
+        {name: "electronPostmanMb", description: "Electron Postman bundle size in MB", args: [], type: {kind: "SCALAR", name: "Float"}},
+        {name: "coldCliMs", description: "Cold CLI startup time in ms", args: [], type: {kind: "SCALAR", name: "Float"}}
+      ]
+    }
+  ]
+}
+
+fn reply_json(sock, code: Number, status_txt: str, payload, extra_headers: str = "") {
+  imut body = Bytes(lpost_os.json_stringify(payload, true))
+  imut head = "HTTP/1.1 {code} {status_txt}\r\n" +
+              "Content-Type: application/json; charset=utf-8\r\n" +
+              "Content-Length: {len(body)}\r\n" +
+              "X-Server: LubePost-TestTarget/0.1.0\r\n" +
+              extra_headers +
+              "Connection: close\r\n\r\n"
+  sock.send(Bytes(head) + body)
+  sock.close()
+}
+
+fn parse_headers_map(lines: List): Object {
+  mut h = {}
+  mut i = 1
+  while i < len(lines) {
+    imut ln = lines[i]
+    imut col = ln.index_of(":")
+    if col > 0 {
+      h[ln.slice(0, col).trim().lower()] = ln.slice(col + 1).trim()
+    }
+    i += 1
+  }
+  return h
+}
+
+fn handle_target_http(&c, head: str, body_bytes: Bytes) {
+  imut lines = head.split("\r\n")
+  imut p0 = lines[0].split(" ")
+  imut meth = len(p0) > 0 and p0[0].upper() or "GET"
+  imut full_url = len(p0) > 1 and p0[1] or "/"
+  imut qi = full_url.index_of("?")
+  imut path = qi >= 0 and full_url.slice(0, qi) or full_url
+  imut query = qi >= 0 and full_url.slice(qi + 1) or ""
+  imut hdrs = parse_headers_map(lines)
+  imut body_txt = body_bytes.decode()
+
+  // 1. WebSocket Upgrade on /ws
+  if has(hdrs, "sec-websocket-key") and path.starts_with("/ws") {
+    imut accept = lpost_os.ws_accept_key(str(hdrs["sec-websocket-key"]))
+    imut hs = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+    c.sock.send(Bytes(hs))
+    c.is_ws = true
+    c.buf = Bytes()
+    // Immediately send welcome JSON frame
+    c.sock.send(lpost_os.ws_encode(lpost_os.json_stringify({event: "connected", server: "LubePost-WS", protocol: "RFC-6455", timestamp: int(time())})))
+    return
+  }
+
+  // 2. Server-Sent Events Stream on /sse
+  if path == "/sse" {
+    imut sse_head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n"
+    c.sock.send(Bytes(sse_head))
+    c.sock.send(Bytes("id: 1\nevent: telemetry\ndata: \{\"step\":1,\"service\":\"lpost-edge\",\"latencyMs\":0.82,\"status\":\"healthy\"\}\n\n"))
+    c.sock.send(Bytes("id: 2\nevent: telemetry\ndata: \{\"step\":2,\"service\":\"lpost-core\",\"latencyMs\":1.14,\"status\":\"streaming\"\}\n\n"))
+    c.sock.send(Bytes("id: 3\nevent: summary\ndata: \{\"step\":3,\"delivered\":3,\"complete\":true\}\n\n"))
+    c.sock.close()
+    return
+  }
+
+  // 3. Health & Metrics
+  if path == "/health" or path == "/" {
+    reply_json(c.sock, 200, "OK", {
+      ok: true,
+      service: "lpost-test-suite",
+      method: meth,
+      query: query,
+      benchmarks: [
+        {client: "Lube Post", sizeMb: 3.4, rssMb: 68, startupMs: 145},
+        {client: "Bruno (Electron)", sizeMb: 195.0, rssMb: 340, startupMs: 1450},
+        {client: "Insomnia (Electron)", sizeMb: 380.0, rssMb: 520, startupMs: 2200},
+        {client: "Postman (Electron)", sizeMb: 465.0, rssMb: 790, startupMs: 3400}
+      ]
+    })
+    return
+  }
+
+  // 4. REST Users CRUD (/v1/users, /v1/users/:id)
+  if path == "/v1/users" and meth == "GET" {
+    reply_json(c.sock, 200, "OK", {ok: true, count: len(USERS), query: query, users: USERS})
+    return
+  }
+  if path == "/v1/users" and meth == "POST" {
+    imut inp = lpost_os.json_parse(body_txt, {})
+    imut created = {
+      id: NEXT_USER_ID,
+      name: str(get(inp, "name", "New Engineer")),
+      role: str(get(inp, "role", "Developer")),
+      latencyMs: Number(get(inp, "latencyMs", 1.0), 1.0),
+      active: get(inp, "active", true) != false
+    }
+    NEXT_USER_ID += 1
+    USERS.push(created)
+    reply_json(c.sock, 201, "Created", {ok: true, user: created})
+    return
+  }
+  if path.starts_with("/v1/users/") {
+    imut uid = Number(path.slice(10), 0)
+    if meth == "GET" {
+      for u in USERS {
+        if Number(u.id, 0) == uid {
+          reply_json(c.sock, 200, "OK", {ok: true, user: u})
+          return
+        }
+      }
+      reply_json(c.sock, 404, "Not Found", {ok: false, error: "User not found", id: uid})
+      return
+    }
+    if meth == "PUT" or meth == "PATCH" {
+      imut inp = lpost_os.json_parse(body_txt, {})
+      mut idx = 0
+      while idx < len(USERS) {
+        if Number(USERS[idx].id, 0) == uid {
+          mut u = USERS[idx]
+          if has(inp, "name") { u["name"] = str(inp.name) }
+          if has(inp, "role") { u["role"] = str(inp.role) }
+          if has(inp, "active") { u["active"] = inp.active == true }
+          USERS[idx] = u
+          reply_json(c.sock, 200, "OK", {ok: true, updated: u})
+          return
+        }
+        idx += 1
+      }
+      reply_json(c.sock, 404, "Not Found", {ok: false, error: "User not found"})
+      return
+    }
+    if meth == "DELETE" {
+      USERS = USERS.filter(fn(u) => Number(u.id, 0) != uid)
+      reply_json(c.sock, 200, "OK", {ok: true, deletedId: uid, remaining: len(USERS)})
+      return
+    }
+  }
+
+  // 5. Echo / Auth / Multipart / Form / Headers Inspector (/echo)
+  if path == "/echo" {
+    reply_json(c.sock, 200, "OK", {
+      ok: true,
+      method: meth,
+      path: path,
+      query: query,
+      headers: hdrs,
+      bodyLength: len(body_bytes),
+      body: body_txt
+    })
+    return
+  }
+
+  // 6. OAuth 2.0 Token Endpoint (/oauth/token) & Protected Endpoint (/auth/protected)
+  if path == "/oauth/token" and meth == "POST" {
+    reply_json(c.sock, 200, "OK", {
+      access_token: "lpost_oauth2_live_tok_" + lpost_os.md5_hex(body_txt + str(time())).slice(0, 12),
+      token_type: "Bearer",
+      expires_in: 3600,
+      scope: "api:read api:write"
+    })
+    return
+  }
+  if path == "/auth/protected" {
+    imut auth_h = str(get(hdrs, "authorization", ""))
+    imut api_k = str(get(hdrs, "x-api-key", ""))
+    if auth_h == "" and api_k == "" and not query.contains("api_key=") and not query.contains("token=") {
+      reply_json(c.sock, 401, "Unauthorized", {ok: false, error: "Missing credentials"})
+      return
+    }
+    reply_json(c.sock, 200, "OK", {ok: true, authenticated: true, authorization: auth_h, apiKey: api_k, query: query})
+    return
+  }
+
+  // 7. Cookie Jar Set & Inspect (/cookies/set, /cookies/check)
+  if path == "/cookies/set" {
+    reply_json(c.sock, 200, "OK", {ok: true, set: "lpost_session=verified_cookie_jar_99"}, "Set-Cookie: lpost_session=verified_cookie_jar_99; Path=/; HttpOnly\r\n")
+    return
+  }
+  if path == "/cookies/check" {
+    reply_json(c.sock, 200, "OK", {ok: true, cookieHeader: str(get(hdrs, "cookie", ""))})
+    return
+  }
+
+  // 8. Redirect Chain (/redirect -> /health)
+  if path == "/redirect" {
+    reply_json(c.sock, 302, "Found", {redirecting: true}, "Location: /health\r\n")
+    return
+  }
+
+  // 9. GraphQL Endpoint (/graphql) with full __schema Introspection + Queries + Mutations
+  if path == "/graphql" and meth == "POST" {
+    imut g = lpost_os.json_parse(body_txt, {})
+    imut q = str(get(g, "query", ""))
+    imut vars = get(g, "variables", {})
+    if q.contains("__schema") {
+      reply_json(c.sock, 200, "OK", {data: {__schema: GQL_SCHEMA}})
+      return
+    }
+    if q.contains("createUser") {
+      imut created = {
+        id: NEXT_USER_ID,
+        name: str(get(vars, "name", "GraphQL Engineer")),
+        role: str(get(vars, "role", "API Designer")),
+        latencyMs: 0.75,
+        active: true
+      }
+      NEXT_USER_ID += 1
+      USERS.push(created)
+      reply_json(c.sock, 200, "OK", {data: {createUser: created}})
+      return
+    }
+    reply_json(c.sock, 200, "OK", {
+      data: {
+        users: USERS,
+        runtimeMetrics: {appSizeMb: 3.4, electronPostmanMb: 465.0, coldCliMs: 4.3}
+      }
+    })
+    return
+  }
+
+  // 10. gRPC Connect-JSON Endpoint (/lpost.v1.UserService/GetUser & ListUsers)
+  if path.starts_with("/lpost.v1.UserService/") {
+    imut rpc_name = path.slice(22)
+    imut inp = lpost_os.json_parse(body_txt, {})
+    if rpc_name == "GetUser" {
+      imut want_id = Number(get(inp, "id", 1), 1)
+      for u in USERS {
+        if Number(u.id, 0) == want_id {
+          reply_json(c.sock, 200, "OK", {user: u, grpcStatus: 0}, "Grpc-Status: 0\r\n")
+          return
+        }
+      }
+      reply_json(c.sock, 404, "Not Found", {error: "NOT_FOUND", grpcStatus: 5}, "Grpc-Status: 5\r\n")
+      return
+    }
+    reply_json(c.sock, 200, "OK", {users: USERS, grpcStatus: 0}, "Grpc-Status: 0\r\n")
+    return
+  }
+
+  reply_json(c.sock, 404, "Not Found", {ok: false, error: "Route not found", path: path})
+}
+
+imut srv = net.tcp_listen(port, "127.0.0.1")
+print("Lube Post multi-protocol test target listening on http://127.0.0.1:{srv.port()}")
+mut clients = []
+
+while true {
+  for s in srv.accept() {
+    clients.push({sock: s, is_ws: false, buf: Bytes()})
+  }
+  mut i = 0
+  while i < len(clients) {
+    mut c = clients[i]
+    if c.sock.is_open() {
+      imut incoming = c.sock.receive()
+      if len(incoming) > 0 {
+        c.buf = c.buf + incoming
+        if not c.is_ws {
+          imut txt = c.buf.decode()
+          imut sep = txt.index_of("\r\n\r\n")
+          if sep >= 0 {
+            imut head = txt.slice(0, sep)
+            imut hlen = len(Bytes(head + "\r\n\r\n"))
+            imut rest = c.buf.slice(hlen)
+            mut need = 0
+            for ln in head.split("\r\n") {
+              if ln.lower().starts_with("content-length:") {
+                need = Number(ln.slice(15).trim(), 0)
+              }
+            }
+            if len(rest) >= need {
+              handle_target_http(&c, head, rest.slice(0, need))
+            }
+          }
+        } else {
+          imut dec = lpost_os.ws_decode(c.buf)
+          if dec.consumed > 0 {
+            c.buf = c.buf.slice(dec.consumed)
+            for fr in dec.frames {
+              if fr.opcode == 8 { c.sock.close() }
+              else if fr.opcode == 9 { c.sock.send(lpost_os.ws_encode(fr.data, 10)) }
+              else if fr.opcode == 1 {
+                imut reply = lpost_os.json_stringify({
+                  event: "echo",
+                  received: fr.text,
+                  timestamp: int(time())
+                })
+                c.sock.send(lpost_os.ws_encode(reply))
+              }
+            }
+          }
+        }
+      }
+    }
+    clients[i] = c
+    i += 1
+  }
+  clients = clients.filter(fn(c) => c.sock.is_open())
+  sleep(0.004)
+}

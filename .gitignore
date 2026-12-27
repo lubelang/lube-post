@@ -1,0 +1,6 @@
+.DS_Store
+/plugins/*.dylib
+/plugins/*.so
+/lpost
+/dist/
+/timelapse/*.raw

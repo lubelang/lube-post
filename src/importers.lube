@@ -1,0 +1,1014 @@
+// importers.lube - cURL, Postman Collection v2.1, Postman Environment, OpenAPI 3.0/Swagger 2.0, HAR & Docs Generator
+import lpost_os
+
+fn next_uid(prefix: str, seed: Number): str {
+  imut h = lpost_os.md5_hex("{prefix}-{seed}-{now()}")
+  return prefix + "_" + h.slice(0, 10)
+}
+
+fn tokenize_shell(cmd: str): List {
+  // Normalize backslash-newline continuations
+  imut src = cmd.replace("\\\r\n", " ").replace("\\\n", " ").trim()
+  mut toks = str[]
+  mut cur = ""
+  mut in_sq = false
+  mut in_dq = false
+  mut esc = false
+  mut has_tok = false
+  mut i = 0
+  imut n = len(src)
+  while i < n {
+    imut ch = src.slice(i, i + 1)
+    if esc {
+      if ch == "n" and in_dq { cur += "\n" }
+      else if ch == "t" and in_dq { cur += "\t" }
+      else { cur += ch }
+      esc = false
+      has_tok = true
+      i += 1
+      continue
+    }
+    if in_sq {
+      if ch == "'" { in_sq = false }
+      else { cur += ch }
+      has_tok = true
+    } else if in_dq {
+      if ch == "\\" { esc = true }
+      else if ch == "\"" { in_dq = false }
+      else { cur += ch }
+      has_tok = true
+    } else {
+      if ch == "\\" { esc = true }
+      else if ch == "'" { in_sq = true; has_tok = true }
+      else if ch == "\"" { in_dq = true; has_tok = true }
+      else if ch == " " or ch == "\t" or ch == "\r" or ch == "\n" {
+        if has_tok {
+          toks.push(cur)
+          cur = ""
+          has_tok = false
+        }
+      } else {
+        cur += ch
+        has_tok = true
+      }
+    }
+    i += 1
+  }
+  if has_tok { toks.push(cur) }
+  return toks
+}
+
+fn split_url_and_query(full_url: str): Object {
+  imut qi = full_url.index_of("?")
+  if qi < 0 {
+    return {baseUrl: full_url, params: []}
+  }
+  imut base_u = full_url.slice(0, qi)
+  imut qs = full_url.slice(qi + 1)
+  mut params = []
+  for pair in qs.split("&") {
+    if pair == "" { continue }
+    imut eq = pair.index_of("=")
+    if eq >= 0 {
+      params.push({key: pair.slice(0, eq), value: pair.slice(eq + 1), description: "", enabled: true})
+    } else {
+      params.push({key: pair, value: "", description: "", enabled: true})
+    }
+  }
+  return {baseUrl: base_u, params: params}
+}
+
+fn extract_path_vars(url_str: str): List {
+  mut pvars = []
+  mut seen = {}
+  for seg in url_str.split("/") {
+    if seg.starts_with(":") and len(seg) > 1 and not seg.slice(1, 2).contains("0") and not seg.slice(1, 2).contains("1") and not seg.slice(1, 2).contains("2") and not seg.slice(1, 2).contains("3") and not seg.slice(1, 2).contains("4") and not seg.slice(1, 2).contains("5") and not seg.slice(1, 2).contains("6") and not seg.slice(1, 2).contains("7") and not seg.slice(1, 2).contains("8") and not seg.slice(1, 2).contains("9") {
+      mut k = seg.slice(1)
+      imut qi = k.index_of("?")
+      if qi >= 0 { k = k.slice(0, qi) }
+      if k != "" and not has(seen, k) {
+        seen[k] = true
+        pvars.push({key: k, value: "", description: "", enabled: true})
+      }
+    }
+  }
+  return pvars
+}
+
+fn parse_curl_command(raw_curl: str): Object {
+  imut toks = tokenize_shell(raw_curl)
+  if len(toks) == 0 { return {ok: false, error: "Empty cURL command"} }
+
+  mut start_i = 0
+  if toks[0] == "curl" or toks[0].ends_with("/curl") { start_i = 1 }
+
+  mut method = ""
+  mut url = ""
+  mut headers = []
+  mut auth = {type: "noauth"}
+  mut data_chunks = str[]
+  mut form_parts = []
+  mut urlencoded_parts = []
+  mut verify_ssl = true
+  mut follow_redirs = true
+
+  mut i = start_i
+  while i < len(toks) {
+    imut t = str(toks[i])
+    if (t == "-X" or t == "--request") and i + 1 < len(toks) {
+      method = str(toks[i + 1]).upper()
+      i += 2
+    } else if (t == "-H" or t == "--header") and i + 1 < len(toks) {
+      imut hline = str(toks[i + 1])
+      imut col = hline.index_of(":")
+      if col > 0 {
+        imut hk = hline.slice(0, col).trim()
+        imut hv = hline.slice(col + 1).trim()
+        if hk.lower() == "authorization" and hv.lower().starts_with("bearer ") {
+          auth = {type: "bearer", token: hv.slice(7).trim()}
+        } else {
+          headers.push({key: hk, value: hv, description: "", enabled: true})
+        }
+      }
+      i += 2
+    } else if (t == "-d" or t == "--data" or t == "--data-raw" or t == "--data-binary" or t == "--data-ascii") and i + 1 < len(toks) {
+      data_chunks.push(str(toks[i + 1]))
+      i += 2
+    } else if t == "--data-urlencode" and i + 1 < len(toks) {
+      imut up = str(toks[i + 1])
+      imut eq = up.index_of("=")
+      if eq >= 0 {
+        urlencoded_parts.push({key: up.slice(0, eq), value: up.slice(eq + 1), enabled: true})
+      } else {
+        urlencoded_parts.push({key: up, value: "", enabled: true})
+      }
+      i += 2
+    } else if (t == "-F" or t == "--form") and i + 1 < len(toks) {
+      imut fp = str(toks[i + 1])
+      imut eq = fp.index_of("=")
+      if eq > 0 {
+        imut fk = fp.slice(0, eq)
+        imut fv = fp.slice(eq + 1)
+        if fv.starts_with("@") {
+          form_parts.push({key: fk, type: "file", filePath: fv.slice(1), value: "", enabled: true})
+        } else {
+          form_parts.push({key: fk, type: "text", value: fv, filePath: "", enabled: true})
+        }
+      }
+      i += 2
+    } else if (t == "-u" or t == "--user") and i + 1 < len(toks) {
+      imut up = str(toks[i + 1])
+      imut col = up.index_of(":")
+      if col >= 0 {
+        auth = {type: "basic", username: up.slice(0, col), password: up.slice(col + 1)}
+      } else {
+        auth = {type: "basic", username: up, password: ""}
+      }
+      i += 2
+    } else if (t == "-A" or t == "--user-agent") and i + 1 < len(toks) {
+      headers.push({key: "User-Agent", value: str(toks[i + 1]), description: "", enabled: true})
+      i += 2
+    } else if (t == "-b" or t == "--cookie") and i + 1 < len(toks) {
+      headers.push({key: "Cookie", value: str(toks[i + 1]), description: "", enabled: true})
+      i += 2
+    } else if t == "--url" and i + 1 < len(toks) {
+      url = str(toks[i + 1])
+      i += 2
+    } else if t == "-k" or t == "--insecure" {
+      verify_ssl = false
+      i += 1
+    } else if t == "-L" or t == "--location" {
+      follow_redirs = true
+      i += 1
+    } else if t == "-I" or t == "--head" {
+      method = "HEAD"
+      i += 1
+    } else if t == "--compressed" or t == "-s" or t == "--silent" or t == "-i" or t == "--include" or t == "-v" or t == "--verbose" or t == "-g" or t == "--globoff" {
+      i += 1
+    } else if t.starts_with("-") {
+      // Skip unknown flag; if next token doesn't start with - and url already found or flag takes arg
+      i += 1
+    } else {
+      if url == "" { url = t }
+      i += 1
+    }
+  }
+
+  if url == "" {
+    return {ok: false, error: "Could not find a target URL in cURL command"}
+  }
+
+  mut body = {
+    mode: "none",
+    raw: "",
+    rawLang: "json",
+    urlencoded: [],
+    formdata: [],
+    binaryFile: "",
+    graphql: {query: "", variables: "\{\}"}
+  }
+
+  if len(form_parts) > 0 {
+    body["mode"] = "formdata"
+    body["formdata"] = form_parts
+    if method == "" { method = "POST" }
+  } else if len(urlencoded_parts) > 0 {
+    body["mode"] = "urlencoded"
+    body["urlencoded"] = urlencoded_parts
+    if method == "" { method = "POST" }
+  } else if len(data_chunks) > 0 {
+    imut joined = data_chunks.join("&")
+    mut ct_low = ""
+    for h in headers {
+      if str(h.key).lower() == "content-type" { ct_low = str(h.value).lower() }
+    }
+    if ct_low.contains("x-www-form-urlencoded") {
+      body["mode"] = "urlencoded"
+      mut up = []
+      for pair in joined.split("&") {
+        imut eq = pair.index_of("=")
+        if eq >= 0 { up.push({key: pair.slice(0, eq), value: pair.slice(eq + 1), enabled: true}) }
+        else if pair != "" { up.push({key: pair, value: "", enabled: true}) }
+      }
+      body["urlencoded"] = up
+    } else {
+      body["mode"] = "raw"
+      body["raw"] = data_chunks.join("\n")
+      if ct_low.contains("xml") { body["rawLang"] = "xml" }
+      else if ct_low.contains("html") { body["rawLang"] = "html" }
+      else if body.raw.trim().starts_with("\{") or body.raw.trim().starts_with("[") { body["rawLang"] = "json" }
+      else { body["rawLang"] = "text" }
+    }
+    if method == "" { method = "POST" }
+  }
+
+  if method == "" { method = "GET" }
+  imut split_u = split_url_and_query(url)
+
+  imut req = {
+    id: next_uid("req", 1),
+    kind: "request",
+    protocol: "http",
+    name: "{method} {split_u.baseUrl}",
+    method: method,
+    url: split_u.baseUrl,
+    params: split_u.params,
+    pathVars: extract_path_vars(split_u.baseUrl),
+    auth: auth,
+    headers: headers,
+    body: body,
+    preRequestScript: "",
+    testScript: "",
+    settings: {httpVersion: "auto", verifySsl: verify_ssl, followRedirects: follow_redirs, maxRedirects: 10},
+    examples: []
+  }
+  return {ok: true, kind: "request", request: req}
+}
+
+fn pm_auth_to_internal(a): Object {
+  if type(a) != "Object" { return {type: "inherit"} }
+  imut t = str(get(a, "type", "noauth")).lower()
+  if t == "noauth" { return {type: "noauth"} }
+  mut kv = {}
+  imut arr = get(a, t, [])
+  if type(arr) == "List" {
+    for entry in arr {
+      if type(entry) == "Object" {
+        kv[str(get(entry, "key", ""))] = get(entry, "value", "")
+      }
+    }
+  } else if type(arr) == "Object" {
+    kv = arr
+  }
+  if t == "bearer" { return {type: "bearer", token: str(get(kv, "token", ""))} }
+  if t == "apikey" { return {type: "apikey", key: str(get(kv, "key", "")), value: str(get(kv, "value", "")), in: str(get(kv, "in", "header"))} }
+  if t == "basic" { return {type: "basic", username: str(get(kv, "username", "")), password: str(get(kv, "password", ""))} }
+  if t == "digest" { return {type: "digest", username: str(get(kv, "username", "")), password: str(get(kv, "password", ""))} }
+  if t == "jwt" { return {type: "jwt", secret: str(get(kv, "secret", "")), payload: str(get(kv, "payload", "\{\}")), headerPrefix: str(get(kv, "headerPrefix", "Bearer")), in: str(get(kv, "addTokenTo", get(kv, "in", "header")))} }
+  if t == "oauth2" { return {type: "oauth2", accessToken: str(get(kv, "accessToken", "")), headerPrefix: str(get(kv, "headerPrefix", "Bearer"))} }
+  if t == "oauth1" { return {type: "oauth1", consumerKey: str(get(kv, "consumerKey", "")), consumerSecret: str(get(kv, "consumerSecret", "")), token: str(get(kv, "token", "")), tokenSecret: str(get(kv, "tokenSecret", ""))} }
+  if t == "hawk" { return {type: "hawk", authId: str(get(kv, "authId", "")), authKey: str(get(kv, "authKey", ""))} }
+  if t == "awsv4" { return {type: "awsv4", accessKey: str(get(kv, "accessKey", "")), secretKey: str(get(kv, "secretKey", "")), region: str(get(kv, "region", "us-east-1")), service: str(get(kv, "service", "execute-api"))} }
+  return {type: t}
+}
+
+fn internal_auth_to_pm(a): Object {
+  if type(a) != "Object" { return {type: "noauth"} }
+  imut t = str(get(a, "type", "inherit")).lower()
+  if t == "inherit" { return {} }
+  if t == "noauth" { return {type: "noauth"} }
+  mut entries = []
+  for k, v in a {
+    if k != "type" {
+      entries.push({key: k, value: str(v), type: "string"})
+    }
+  }
+  mut out = {type: t}
+  out[t] = entries
+  return out
+}
+
+fn extract_pm_events(events): Object {
+  mut pre = ""
+  mut tst = ""
+  if type(events) != "List" { return {pre: pre, test: tst} }
+  for ev in events {
+    if type(ev) != "Object" { continue }
+    imut listen = str(get(ev, "listen", ""))
+    imut sc = get(ev, "script", {})
+    imut exec_v = get(sc, "exec", "")
+    mut code = ""
+    if type(exec_v) == "List" {
+      mut lns = str[]
+      for l in exec_v { lns.push(str(l)) }
+      code = lns.join("\n")
+    } else {
+      code = str(exec_v)
+    }
+    if listen == "prerequest" { pre = code }
+    else if listen == "test" { tst = code }
+  }
+  return {pre: pre, test: tst}
+}
+
+fn convert_pm_items(items: List, &seed): List {
+  mut out = []
+  if type(items) != "List" { return out }
+  for it in items {
+    if type(it) != "Object" { continue }
+    seed += 1
+    if has(it, "item") and type(it.item) == "List" and not has(it, "request") {
+      out.push({
+        id: next_uid("fld", seed),
+        kind: "folder",
+        name: str(get(it, "name", "Folder")),
+        description: str(get(it, "description", "")),
+        items: convert_pm_items(it.item, &seed)
+      })
+      continue
+    }
+    imut r = get(it, "request", {})
+    mut raw_url = ""
+    mut params = []
+    mut pvars = []
+    imut u_field = get(r, "url", "")
+    if type(u_field) == "str" {
+      imut sp = split_url_and_query(u_field)
+      raw_url = sp.baseUrl
+      params = sp.params
+    } else if type(u_field) == "Object" {
+      imut raw_s = str(get(u_field, "raw", ""))
+      imut qi = raw_s.index_of("?")
+      raw_url = qi >= 0 and raw_s.slice(0, qi) or raw_s
+      for qp in get(u_field, "query", []) {
+        if type(qp) == "Object" {
+          params.push({
+            key: str(get(qp, "key", "")),
+            value: str(get(qp, "value", "")),
+            description: str(get(qp, "description", "")),
+            enabled: get(qp, "disabled", false) != true
+          })
+        }
+      }
+      for pv in get(u_field, "variable", []) {
+        if type(pv) == "Object" {
+          pvars.push({
+            key: str(get(pv, "key", "")),
+            value: str(get(pv, "value", "")),
+            description: str(get(pv, "description", "")),
+            enabled: true
+          })
+        }
+      }
+    }
+    if len(pvars) == 0 { pvars = extract_path_vars(raw_url) }
+
+    mut hdrs = []
+    for h in get(r, "header", []) {
+      if type(h) == "Object" {
+        hdrs.push({
+          key: str(get(h, "key", "")),
+          value: str(get(h, "value", "")),
+          description: str(get(h, "description", "")),
+          enabled: get(h, "disabled", false) != true
+        })
+      }
+    }
+
+    imut b = get(r, "body", {})
+    imut bmode = str(get(b, "mode", "none")).lower()
+    imut meth_up = str(get(r, "method", "GET")).upper()
+    mut proto = str(get(it, "_lpost_protocol", "http")).lower()
+    if raw_url.starts_with("ws://") or raw_url.starts_with("wss://") or meth_up == "WS" { proto = "websocket" }
+    else if meth_up == "SSE" { proto = "sse" }
+    else if meth_up == "GRPC" { proto = "grpc" }
+    mut body_obj = {
+      mode: bmode == "file" and "binary" or bmode,
+      raw: str(get(b, "raw", "")),
+      rawLang: str(get(get(get(b, "options", {}), "raw", {}), "language", "json")),
+      urlencoded: [],
+      formdata: [],
+      binaryFile: str(get(get(b, "file", {}), "src", "")),
+      graphql: {query: "", variables: "\{\}"}
+    }
+    if bmode == "urlencoded" {
+      for up in get(b, "urlencoded", []) {
+        body_obj.urlencoded.push({
+          key: str(get(up, "key", "")),
+          value: str(get(up, "value", "")),
+          description: str(get(up, "description", "")),
+          enabled: get(up, "disabled", false) != true
+        })
+      }
+    } else if bmode == "formdata" {
+      for fp in get(b, "formdata", []) {
+        body_obj.formdata.push({
+          key: str(get(fp, "key", "")),
+          type: str(get(fp, "type", "text")),
+          value: str(get(fp, "value", "")),
+          filePath: str(get(fp, "src", "")),
+          enabled: get(fp, "disabled", false) != true
+        })
+      }
+    } else if bmode == "graphql" {
+      proto = "graphql"
+      imut gq = get(b, "graphql", {})
+      body_obj["graphql"] = {
+        query: str(get(gq, "query", "")),
+        variables: type(get(gq, "variables", "")) == "Object" and lpost_os.json_stringify(gq.variables, true) or str(get(gq, "variables", "\{\}"))
+      }
+    }
+
+    imut evs = extract_pm_events(get(it, "event", []))
+    mut examples = []
+    for resp_ex in get(it, "response", []) {
+      if type(resp_ex) == "Object" {
+        seed += 1
+        mut ex_hdrs = []
+        for eh in get(resp_ex, "header", []) {
+          if type(eh) == "Object" { ex_hdrs.push({key: str(get(eh, "key", "")), value: str(get(eh, "value", ""))}) }
+        }
+        examples.push({
+          id: next_uid("ex", seed),
+          name: str(get(resp_ex, "name", "Saved Example")),
+          status: Number(get(resp_ex, "code", 200), 200),
+          statusText: str(get(resp_ex, "status", "OK")),
+          headers: ex_hdrs,
+          body: str(get(resp_ex, "body", ""))
+        })
+      }
+    }
+
+    out.push({
+      id: next_uid("req", seed),
+      kind: "request",
+      protocol: proto,
+      name: str(get(it, "name", "Imported Request")),
+      description: str(get(r, "description", "")),
+      method: str(get(r, "method", "GET")).upper(),
+      url: raw_url,
+      params: params,
+      pathVars: pvars,
+      auth: has(r, "auth") and pm_auth_to_internal(r.auth) or {type: "inherit"},
+      headers: hdrs,
+      body: body_obj,
+      preRequestScript: evs.pre,
+      testScript: evs.test,
+      settings: {httpVersion: "auto", verifySsl: true, followRedirects: true, maxRedirects: 10},
+      grpc: get(it, "_lpost_grpc", {}),
+      examples: examples
+    })
+  }
+  return out
+}
+
+fn import_postman_collection_v21(obj: Object): Object {
+  imut info = get(obj, "info", {})
+  mut seed = 10
+  mut vars = []
+  for v in get(obj, "variable", []) {
+    if type(v) == "Object" {
+      imut val_s = str(get(v, "value", ""))
+      vars.push({
+        key: str(get(v, "key", "")),
+        initial: val_s,
+        value: val_s,
+        type: str(get(v, "type", "default")),
+        enabled: get(v, "disabled", false) != true
+      })
+    }
+  }
+  imut evs = extract_pm_events(get(obj, "event", []))
+  imut col = {
+    id: next_uid("col", 1),
+    name: str(get(info, "name", get(obj, "name", "Imported Collection"))),
+    description: str(get(info, "description", "")),
+    auth: has(obj, "auth") and pm_auth_to_internal(obj.auth) or {type: "noauth"},
+    variables: vars,
+    preRequestScript: evs.pre,
+    testScript: evs.test,
+    items: convert_pm_items(get(obj, "item", []), &seed)
+  }
+  return {ok: true, kind: "collection", collection: col}
+}
+
+fn export_pm_items(items: List): List {
+  mut out = []
+  for it in items {
+    if str(get(it, "kind", "")) == "folder" {
+      out.push({
+        name: str(get(it, "name", "Folder")),
+        description: str(get(it, "description", "")),
+        item: export_pm_items(get(it, "items", []))
+      })
+      continue
+    }
+    mut qlist = []
+    mut qparts = str[]
+    for qp in get(it, "params", []) {
+      imut dis = get(qp, "enabled", true) == false
+      qlist.push({key: str(get(qp, "key", "")), value: str(get(qp, "value", "")), description: str(get(qp, "description", "")), disabled: dis})
+      if not dis and str(get(qp, "key", "")) != "" {
+        qparts.push(str(qp.key) + "=" + str(get(qp, "value", "")))
+      }
+    }
+    mut full_raw = str(get(it, "url", ""))
+    if len(qparts) > 0 {
+      full_raw += (full_raw.contains("?") and "&" or "?") + qparts.join("&")
+    }
+    mut hlist = []
+    for h in get(it, "headers", []) {
+      hlist.push({
+        key: str(get(h, "key", "")),
+        value: str(get(h, "value", "")),
+        description: str(get(h, "description", "")),
+        disabled: get(h, "enabled", true) == false
+      })
+    }
+    imut b = get(it, "body", {mode: "none"})
+    imut bm = str(get(b, "mode", "none"))
+    mut pm_body = {mode: bm}
+    if bm == "raw" {
+      pm_body["raw"] = str(get(b, "raw", ""))
+      pm_body["options"] = {raw: {language: str(get(b, "rawLang", "json"))}}
+    } else if bm == "urlencoded" {
+      pm_body["urlencoded"] = get(b, "urlencoded", [])
+    } else if bm == "formdata" {
+      pm_body["formdata"] = get(b, "formdata", [])
+    } else if bm == "graphql" {
+      pm_body["graphql"] = get(b, "graphql", {})
+    }
+
+    mut evs = []
+    if str(get(it, "preRequestScript", "")).trim() != "" {
+      evs.push({listen: "prerequest", script: {type: "text/javascript", exec: str(it.preRequestScript).split("\n")}})
+    }
+    if str(get(it, "testScript", "")).trim() != "" {
+      evs.push({listen: "test", script: {type: "text/javascript", exec: str(it.testScript).split("\n")}})
+    }
+
+    mut pm_resps = []
+    for ex in get(it, "examples", []) {
+      pm_resps.push({
+        name: str(get(ex, "name", "Example")),
+        status: str(get(ex, "statusText", "OK")),
+        code: Number(get(ex, "status", 200), 200),
+        header: get(ex, "headers", []),
+        body: str(get(ex, "body", ""))
+      })
+    }
+
+    mut req_export = {
+      method: str(get(it, "method", "GET")),
+      header: hlist,
+      body: pm_body,
+      url: {raw: full_raw, query: qlist, variable: get(it, "pathVars", [])},
+      description: str(get(it, "description", ""))
+    }
+    imut pm_a = internal_auth_to_pm(get(it, "auth", {type: "inherit"}))
+    if has(pm_a, "type") { req_export["auth"] = pm_a }
+
+    mut item_export = {
+      name: str(get(it, "name", "Request")),
+      _lpost_protocol: str(get(it, "protocol", "http")),
+      event: evs,
+      request: req_export,
+      response: pm_resps
+    }
+    if has(it, "grpc") { item_export["_lpost_grpc"] = it.grpc }
+    out.push(item_export)
+  }
+  return out
+}
+
+fn export_postman_collection_v21(col: Object): Object {
+  mut vars = []
+  for v in get(col, "variables", []) {
+    vars.push({
+      key: str(get(v, "key", "")),
+      value: str(get(v, "value", "")),
+      type: str(get(v, "type", "string")),
+      disabled: get(v, "enabled", true) == false
+    })
+  }
+  mut evs = []
+  if str(get(col, "preRequestScript", "")).trim() != "" {
+    evs.push({listen: "prerequest", script: {type: "text/javascript", exec: str(col.preRequestScript).split("\n")}})
+  }
+  if str(get(col, "testScript", "")).trim() != "" {
+    evs.push({listen: "test", script: {type: "text/javascript", exec: str(col.testScript).split("\n")}})
+  }
+  return {
+    info: {
+      _postman_id: str(get(col, "id", "col_lpost")),
+      name: str(get(col, "name", "Lube Post Collection")),
+      description: str(get(col, "description", "")),
+      schema: "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+    },
+    item: export_pm_items(get(col, "items", [])),
+    auth: internal_auth_to_pm(get(col, "auth", {type: "noauth"})),
+    event: evs,
+    variable: vars
+  }
+}
+
+fn import_postman_environment(obj: Object): Object {
+  mut vals = []
+  for v in get(obj, "values", []) {
+    if type(v) == "Object" {
+      imut val_s = str(get(v, "value", ""))
+      vals.push({
+        key: str(get(v, "key", "")),
+        initial: val_s,
+        value: val_s,
+        type: str(get(v, "type", "default")),
+        enabled: get(v, "enabled", true) != false
+      })
+    }
+  }
+  return {
+    ok: true,
+    kind: "environment",
+    environment: {
+      id: next_uid("env", 1),
+      name: str(get(obj, "name", "Imported Environment")),
+      values: vals
+    }
+  }
+}
+
+fn export_postman_environment(env: Object): Object {
+  return {
+    id: str(get(env, "id", "env_lpost")),
+    name: str(get(env, "name", "Environment")),
+    values: get(env, "values", []),
+    _postman_variable_scope: "environment",
+    _postman_exported_using: "Lube Post/" + "0.1.0"
+  }
+}
+
+fn sample_from_schema(schema, components: Object, depth: Number = 0) {
+  if depth > 5 or type(schema) != "Object" { return "" }
+  if has(schema, "$ref") {
+    imut ref_s = str(schema["$ref"])
+    imut parts = ref_s.split("/")
+    if len(parts) >= 4 {
+      imut sname = parts[len(parts) - 1]
+      imut target = get(get(components, "schemas", {}), sname, false)
+      if type(target) == "Object" { return sample_from_schema(target, components, depth + 1) }
+    }
+  }
+  if has(schema, "example") { return schema["example"] }
+  if has(schema, "default") { return schema["default"] }
+  imut st = str(get(schema, "type", "object")).lower()
+  if st == "string" {
+    imut fmt = str(get(schema, "format", ""))
+    if fmt == "email" { return "user@example.com" }
+    if fmt == "date-time" { return "2026-01-01T00:00:00Z" }
+    if fmt == "uuid" { return "550e8400-e29b-41d4-a716-446655440000" }
+    return "string"
+  }
+  if st == "integer" or st == "number" { return 1 }
+  if st == "boolean" { return true }
+  if st == "array" {
+    return [sample_from_schema(get(schema, "items", {type: "string"}), components, depth + 1)]
+  }
+  mut out = {}
+  imut props = get(schema, "properties", {})
+  if type(props) == "Object" {
+    for pk, pv in props {
+      out[pk] = sample_from_schema(pv, components, depth + 1)
+    }
+  }
+  return out
+}
+
+fn import_openapi_object(spec: Object): Object {
+  imut info = get(spec, "info", {})
+  imut title = str(get(info, "title", "OpenAPI Collection"))
+  imut desc = str(get(info, "description", ""))
+  mut base_url = "https://api.example.com"
+  imut servers = get(spec, "servers", [])
+  if type(servers) == "List" and len(servers) > 0 and type(servers[0]) == "Object" {
+    base_url = str(get(servers[0], "url", base_url))
+  } else if has(spec, "host") {
+    imut scheme = (type(get(spec, "schemes", false)) == "List" and len(spec.schemes) > 0) and str(spec.schemes[0]) or "https"
+    base_url = scheme + "://" + str(spec.host) + str(get(spec, "basePath", ""))
+  }
+  if base_url.ends_with("/") { base_url = base_url.slice(0, len(base_url) - 1) }
+
+  imut components = has(spec, "components") and get(spec, "components", {}) or {schemas: get(spec, "definitions", {})}
+  imut paths = get(spec, "paths", {})
+  mut tag_folders = {}
+  mut root_items = []
+  mut seed = 100
+
+  imut http_verbs = ["get", "post", "put", "patch", "delete", "head", "options"]
+  if type(paths) == "Object" {
+    for route_path, path_item in paths {
+      if type(path_item) != "Object" { continue }
+      // Convert OpenAPI {param} -> Postman :param
+      mut pm_path = str(route_path)
+      while pm_path.contains("\{") and pm_path.contains("\}") {
+        imut o = pm_path.index_of("\{")
+        imut c = pm_path.index_of("\}")
+        if c > o {
+          imut vname = pm_path.slice(o + 1, c)
+          pm_path = pm_path.slice(0, o) + ":" + vname + pm_path.slice(c + 1)
+        } else {
+          break
+        }
+      }
+
+      for verb in http_verbs {
+        if not has(path_item, verb) { continue }
+        imut op = path_item[verb]
+        if type(op) != "Object" { continue }
+        seed += 1
+        imut summary = str(get(op, "summary", get(op, "operationId", verb.upper() + " " + route_path)))
+        mut qparams = []
+        mut pvars = []
+        mut hdrs = []
+
+        imut all_params = get(path_item, "parameters", []) + get(op, "parameters", [])
+        for prm in all_params {
+          if type(prm) != "Object" { continue }
+          imut loc = str(get(prm, "in", "query")).lower()
+          imut pk = str(get(prm, "name", ""))
+          imut pdesc = str(get(prm, "description", ""))
+          if loc == "query" { qparams.push({key: pk, value: "", description: pdesc, enabled: get(prm, "required", false) == true}) }
+          else if loc == "path" { pvars.push({key: pk, value: "", description: pdesc, enabled: true}) }
+          else if loc == "header" { hdrs.push({key: pk, value: "", description: pdesc, enabled: true}) }
+        }
+        if len(pvars) == 0 { pvars = extract_path_vars(pm_path) }
+
+        mut body_obj = {mode: "none", raw: "", rawLang: "json", urlencoded: [], formdata: [], binaryFile: "", graphql: {query: "", variables: "\{\}"}}
+        if has(op, "requestBody") and type(op.requestBody) == "Object" {
+          imut content = get(op.requestBody, "content", {})
+          if has(content, "application/json") {
+            imut sch = get(content["application/json"], "schema", {})
+            imut samp = sample_from_schema(sch, components, 0)
+            body_obj["mode"] = "raw"
+            body_obj["rawLang"] = "json"
+            body_obj["raw"] = lpost_os.json_stringify(samp, true)
+            hdrs.push({key: "Content-Type", value: "application/json", description: "", enabled: true})
+          }
+        }
+
+        mut examples = []
+        imut resps = get(op, "responses", {})
+        if type(resps) == "Object" {
+          for code_s, robj in resps {
+            if type(robj) != "Object" { continue }
+            seed += 1
+            mut ex_body = ""
+            imut rcont = get(robj, "content", {})
+            if type(rcont) == "Object" and has(rcont, "application/json") {
+              imut rsch = get(rcont["application/json"], "schema", {})
+              ex_body = lpost_os.json_stringify(sample_from_schema(rsch, components, 0), true)
+            }
+            examples.push({
+              id: next_uid("ex", seed),
+              name: code_s + " " + str(get(robj, "description", "Response")),
+              status: Number(code_s, 200),
+              statusText: str(get(robj, "description", "OK")),
+              headers: [{key: "Content-Type", value: "application/json"}],
+              body: ex_body
+            })
+          }
+        }
+
+        imut req = {
+          id: next_uid("req", seed),
+          kind: "request",
+          protocol: "http",
+          name: summary,
+          description: str(get(op, "description", "")),
+          method: verb.upper(),
+          url: "\{\{baseUrl\}\}" + pm_path,
+          params: qparams,
+          pathVars: pvars,
+          auth: {type: "inherit"},
+          headers: hdrs,
+          body: body_obj,
+          preRequestScript: "",
+          testScript: "",
+          settings: {httpVersion: "auto", verifySsl: true, followRedirects: true, maxRedirects: 10},
+          examples: examples
+        }
+
+        imut tags = get(op, "tags", [])
+        if type(tags) == "List" and len(tags) > 0 {
+          imut tname = str(tags[0])
+          if not has(tag_folders, tname) {
+            seed += 1
+            tag_folders[tname] = {id: next_uid("fld", seed), kind: "folder", name: tname, description: "", items: []}
+          }
+          tag_folders[tname].items.push(req)
+        } else {
+          root_items.push(req)
+        }
+      }
+    }
+  }
+
+  mut final_items = []
+  for _, fld in tag_folders { final_items.push(fld) }
+  for ri in root_items { final_items.push(ri) }
+
+  imut col = {
+    id: next_uid("col", 1),
+    name: title,
+    description: desc,
+    auth: {type: "noauth"},
+    variables: [
+      {key: "baseUrl", initial: base_url, value: base_url, type: "default", enabled: true}
+    ],
+    preRequestScript: "",
+    testScript: "",
+    items: final_items
+  }
+  return {ok: true, kind: "collection", collection: col}
+}
+
+fn import_har_archive(obj: Object): Object {
+  imut entries = get(get(obj, "log", {}), "entries", [])
+  if type(entries) != "List" { return {ok: false, error: "Invalid HAR file"} }
+  mut items = []
+  mut seed = 1
+  for ent in entries {
+    if type(ent) != "Object" { continue }
+    imut r = get(ent, "request", {})
+    seed += 1
+    imut sp = split_url_and_query(str(get(r, "url", "")))
+    mut hdrs = []
+    for h in get(r, "headers", []) {
+      if type(h) == "Object" and not str(get(h, "name", "")).starts_with(":") {
+        hdrs.push({key: str(get(h, "name", "")), value: str(get(h, "value", "")), description: "", enabled: true})
+      }
+    }
+    imut pd = get(r, "postData", {})
+    imut pd_txt = str(get(pd, "text", ""))
+    items.push({
+      id: next_uid("req", seed),
+      kind: "request",
+      protocol: "http",
+      name: str(get(r, "method", "GET")) + " " + sp.baseUrl,
+      method: str(get(r, "method", "GET")).upper(),
+      url: sp.baseUrl,
+      params: sp.params,
+      pathVars: [],
+      auth: {type: "noauth"},
+      headers: hdrs,
+      body: {mode: pd_txt != "" and "raw" or "none", raw: pd_txt, rawLang: "json", urlencoded: [], formdata: [], binaryFile: "", graphql: {query: "", variables: "\{\}"}},
+      preRequestScript: "",
+      testScript: "",
+      settings: {httpVersion: "auto", verifySsl: true, followRedirects: true, maxRedirects: 10},
+      examples: []
+    })
+  }
+  return {
+    ok: true,
+    kind: "collection",
+    collection: {
+      id: next_uid("col", 1),
+      name: "Imported HAR Archive",
+      description: "Imported HTTP Archive requests",
+      auth: {type: "noauth"},
+      variables: [],
+      preRequestScript: "",
+      testScript: "",
+      items: items
+    }
+  }
+}
+
+fn auto_import_payload(raw_input: str): Object {
+  imut trimmed = raw_input.trim()
+  if trimmed == "" { return {ok: false, error: "Empty import input"} }
+  if trimmed.starts_with("curl ") or trimmed.starts_with("curl\t") or trimmed.starts_with("curl\n") {
+    return parse_curl_command(trimmed)
+  }
+  if trimmed.starts_with("\{") {
+    imut obj = lpost_os.json_parse(trimmed, false)
+    if type(obj) != "Object" {
+      return {ok: false, error: "Invalid JSON document"}
+    }
+    if has(obj, "openapi") or has(obj, "swagger") {
+      return import_openapi_object(obj)
+    }
+    if has(obj, "log") and type(get(obj.log, "entries", false)) == "List" {
+      return import_har_archive(obj)
+    }
+    if str(get(obj, "_postman_variable_scope", "")) == "environment" or (has(obj, "values") and not has(obj, "item")) {
+      return import_postman_environment(obj)
+    }
+    if has(obj, "item") or has(obj, "info") {
+      return import_postman_collection_v21(obj)
+    }
+    return {ok: false, error: "Unrecognized JSON schema (expected Postman Collection v2.1, Environment, OpenAPI 3.0, or HAR)"}
+  }
+  return {ok: false, error: "Unsupported format. Paste a cURL command, Postman Collection/Environment JSON, OpenAPI 3.0 JSON, or HAR."}
+}
+
+fn append_docs_items_md(items: List, heading_prefix: str, &lines) {
+  for it in items {
+    if str(get(it, "kind", "")) == "folder" {
+      lines.push("{heading_prefix} 📁 " + str(get(it, "name", "Folder")))
+      if str(get(it, "description", "")).trim() != "" {
+        lines.push("")
+        lines.push(str(it.description))
+      }
+      lines.push("")
+      append_docs_items_md(get(it, "items", []), heading_prefix + "#", &lines)
+      continue
+    }
+    imut meth = str(get(it, "method", "GET")).upper()
+    imut url = str(get(it, "url", ""))
+    lines.push("{heading_prefix} `{meth}` " + str(get(it, "name", "Request")))
+    lines.push("")
+    lines.push("```http")
+    lines.push("{meth} {url}")
+    lines.push("```")
+    if str(get(it, "description", "")).trim() != "" {
+      lines.push("")
+      lines.push(str(it.description))
+    }
+    imut hdrs = get(it, "headers", [])
+    if type(hdrs) == "List" and len(hdrs) > 0 {
+      lines.push("")
+      lines.push("**Headers**")
+      lines.push("")
+      lines.push("| Key | Value | Description |")
+      lines.push("| --- | --- | --- |")
+      for h in hdrs {
+        if get(h, "enabled", true) != false {
+          lines.push("| `" + str(get(h, "key", "")) + "` | `" + str(get(h, "value", "")) + "` | " + str(get(h, "description", "")) + " |")
+        }
+      }
+    }
+    imut b = get(it, "body", {})
+    if str(get(b, "mode", "none")) == "raw" and str(get(b, "raw", "")).trim() != "" {
+      lines.push("")
+      lines.push("**Request Body**")
+      lines.push("")
+      lines.push("```" + str(get(b, "rawLang", "json")))
+      lines.push(str(b.raw))
+      lines.push("```")
+    }
+    for ex in get(it, "examples", []) {
+      lines.push("")
+      lines.push("**Example Response — " + str(get(ex, "status", 200)) + " " + str(get(ex, "name", "")) + "**")
+      lines.push("")
+      lines.push("```json")
+      lines.push(str(get(ex, "body", "")))
+      lines.push("```")
+    }
+    lines.push("")
+  }
+}
+
+fn generate_collection_markdown_docs(col: Object): str {
+  mut lines = ["# " + str(get(col, "name", "API Documentation")), ""]
+  if str(get(col, "description", "")).trim() != "" {
+    lines.push(str(col.description))
+    lines.push("")
+  }
+  imut vars = get(col, "variables", [])
+  if type(vars) == "List" and len(vars) > 0 {
+    lines.push("## Collection Variables")
+    lines.push("")
+    lines.push("| Variable | Current Value |")
+    lines.push("| --- | --- |")
+    for v in vars {
+      if get(v, "enabled", true) != false {
+        lines.push("| `\{\{" + str(get(v, "key", "")) + "\}\}` | `" + str(get(v, "value", "")) + "` |")
+      }
+    }
+    lines.push("")
+  }
+  lines.push("## Endpoints")
+  lines.push("")
+  append_docs_items_md(get(col, "items", []), "###", &lines)
+  return lines.join("\n")
+}

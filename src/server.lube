@@ -1,0 +1,654 @@
+// server.lube - Non-Blocking Local HTTP + WebSocket RPC Server, Async Poller, Snapshot Engine & Hot-Reload Watcher
+import fs
+import net
+import sys
+import lpost_os
+import "state"
+import "menus"
+import "http_engine"
+import "importers"
+import "codegen"
+import "mock_server"
+import "runner"
+
+fn pad_seq(n: Number): str {
+  if n < 10 { return "00{n}" }
+  if n < 100 { return "0{n}" }
+  return str(n)
+}
+
+fn content_type_for(path: str): str {
+  if path.ends_with(".html") { return "text/html; charset=utf-8" }
+  if path.ends_with(".css") { return "text/css; charset=utf-8" }
+  if path.ends_with(".js") or path.ends_with(".mjs") { return "application/javascript; charset=utf-8" }
+  if path.ends_with(".json") { return "application/json; charset=utf-8" }
+  if path.ends_with(".svg") { return "image/svg+xml" }
+  if path.ends_with(".png") { return "image/png" }
+  if path.ends_with(".gif") { return "image/gif" }
+  return "text/plain; charset=utf-8"
+}
+
+fn send_http_response(sock, status: Number, status_text: str, ctype: str, body) {
+  mut raw_body = Bytes()
+  if type(body) == "Bytes" {
+    raw_body = body
+  } else {
+    raw_body = Bytes(str(body))
+  }
+  imut head = "HTTP/1.1 {status} {status_text}\r\n" +
+              "Content-Type: {ctype}\r\n" +
+              "Content-Length: {len(raw_body)}\r\n" +
+              "Cache-Control: no-store, no-cache, must-revalidate\r\n" +
+              "Connection: close\r\n\r\n"
+  sock.send(Bytes(head) + raw_body)
+  sock.close()
+}
+
+fn ws_broadcast(&app, payload: Object) {
+  imut frame = lpost_os.ws_encode(lpost_os.json_stringify(payload))
+  for c in app.clients {
+    if c.is_ws and c.sock.is_open() {
+      c.sock.send(frame)
+    }
+  }
+}
+
+fn ws_send_client(client, payload: Object) {
+  if client.is_ws and client.sock.is_open() {
+    client.sock.send(lpost_os.ws_encode(lpost_os.json_stringify(payload)))
+  }
+}
+
+fn write_server_lock(port: Number) {
+  imut info = {
+    pid: sys.pid(),
+    port: port,
+    startedAt: int(time())
+  }
+  write_file("{lpost_home_dir()}/server.json", lpost_os.json_stringify(info, true) + "\n")
+}
+
+fn capture_timelapse_frame(&app, label: str, target_wid: Number = 0): Object {
+  mut wid = app.win_id
+  if target_wid > 0 { wid = target_wid }
+  if wid <= 0 {
+    return {ok: false, error: "No native window active"}
+  }
+  imut tdir = "{app.app_dir}/timelapse"
+  if not fs.exists(tdir) { fs.make_dir(tdir) }
+  app.snap_seq += 1
+  imut seq_s = pad_seq(app.snap_seq)
+  mut clean_lbl = label.replace(" ", "_").replace("/", "_").replace("-", "_")
+  if clean_lbl == "" { clean_lbl = "progress" }
+  imut fname = "frame_{seq_s}_{clean_lbl}.png"
+  imut fpath = "{tdir}/{fname}"
+  imut ok = lpost_os.window_snapshot(wid, fpath, 1920)
+  return {ok: ok, seq: app.snap_seq, file: fpath, name: fname, winId: wid}
+}
+
+fn build_init_payload(&app): Object {
+  return {
+    type: "init",
+    version: LPOST_VERSION,
+    prefs: app.prefs,
+    ws: app.ws,
+    mocks: serialize_live_mocks(&app),
+    menus: build_native_menus(),
+    hotCount: app.hot_count
+  }
+}
+
+fn execute_rpc_method(&app, method: str, params: Object): Object {
+  if method == "app.init" or method == "workspace.get" {
+    return build_init_payload(&app)
+  }
+
+  if method == "workspace.resetStarter" {
+    app.ws["collections"] = default_collections()
+    app.ws["activeEnvironmentId"] = "env_local_dev"
+    persist_workspace_state(&app.ws)
+    ws_broadcast(&app, build_init_payload(&app))
+    return {ok: true, ws: app.ws}
+  }
+
+  if method == "workspace.save" {
+    if has(params, "collections") { app.ws["collections"] = params.collections }
+    if has(params, "environments") { app.ws["environments"] = params.environments }
+    if has(params, "activeEnvironmentId") { app.ws["activeEnvironmentId"] = str(params.activeEnvironmentId) }
+    if has(params, "globals") { app.ws["globals"] = params.globals }
+    if has(params, "vault") { app.ws["vault"] = params.vault }
+    if has(params, "cookies") { app.ws["cookies"] = params.cookies }
+    if has(params, "history") { app.ws["history"] = params.history }
+    if has(params, "workspaces") { app.ws["workspaces"] = params.workspaces }
+    if has(params, "activeWorkspaceId") { app.ws["activeWorkspaceId"] = str(params.activeWorkspaceId) }
+    persist_workspace_state(&app.ws)
+    return {ok: true}
+  }
+
+  if method == "prefs.save" {
+    for k, v in params { app.prefs[k] = v }
+    save_preferences(app.prefs)
+    if app.win_id > 0 and has(params, "theme") {
+      imut is_dark = str(params.theme) != "light"
+      if is_dark {
+        lpost_os.window_set_appearance(app.win_id, true, 0.110, 0.110, 0.110)
+      } else {
+        lpost_os.window_set_appearance(app.win_id, false, 0.976, 0.976, 0.980)
+      }
+    }
+    return {ok: true, prefs: app.prefs}
+  }
+
+  if method == "http.send" {
+    imut req = get(params, "request", {})
+    imut col_id = str(get(params, "collectionId", ""))
+    imut tab_id = str(get(params, "tabId", ""))
+    app.next_http_id += 1
+    imut hid = app.next_http_id
+    imut col = find_collection_for_req(get(app.ws, "collections", []), col_id, str(get(req, "id", "")))
+    imut prep = prepare_and_run_pre_scripts(&app.ws, app.prefs, req, col, 0, 1, {})
+    imut started = lpost_os.http_request_async(hid, prep.spec)
+    if not started {
+      return {ok: false, error: "Could not start async HTTP worker"}
+    }
+    app.inflight_http[str(hid)] = {
+      reqId: hid,
+      tabId: tab_id,
+      req: req,
+      col: col,
+      prep: prep
+    }
+    return {ok: true, asyncReqId: hid, effectiveUrl: prep.spec.url}
+  }
+
+  if method == "http.sendSync" {
+    imut req = get(params, "request", {})
+    imut col_id = str(get(params, "collectionId", ""))
+    imut resp = execute_request_sync(&app.ws, app.prefs, req, col_id)
+    persist_workspace_state(&app.ws)
+    return {ok: true, response: resp, ws: app.ws}
+  }
+
+  if method == "http.cancel" {
+    imut hid = Number(get(params, "asyncReqId", 0), 0)
+    return {ok: lpost_os.http_cancel(hid)}
+  }
+
+  if method == "oauth2.fetchToken" {
+    return oauth2_fetch_token(&app.ws, app.prefs, params)
+  }
+
+  if method == "graphql.introspect" {
+    return graphql_introspect(&app.ws, app.prefs, get(params, "request", {}))
+  }
+
+  if method == "grpc.parseProto" {
+    return parse_proto_definition(str(get(params, "proto", "")))
+  }
+
+  if method == "ws.connect" {
+    imut col = find_collection_for_req(get(app.ws, "collections", []), str(get(params, "collectionId", "")), "")
+    imut vars = build_merged_vars(&app.ws, col, {})
+    mut url = build_effective_url(str(get(params, "url", "")), get(params, "params", []), [], vars)
+    mut hdrs = []
+    for h in get(params, "headers", []) {
+      if type(h) == "Object" and get(h, "enabled", true) != false and str(get(h, "key", "")).trim() != "" {
+        hdrs.push({key: interpolate_vars(str(h.key).trim(), vars), value: interpolate_vars(str(get(h, "value", "")), vars), enabled: true})
+      }
+    }
+    mut extra = {}
+    apply_auth_config(get(params, "auth", {type: "noauth"}), get(col, "auth", {type: "noauth"}), "GET", &url, &hdrs, &extra, vars)
+    imut ws_id = lpost_os.ws_client_connect(url, hdrs)
+    return {ok: true, wsId: ws_id, url: url}
+  }
+
+  if method == "ws.send" {
+    imut ws_id = Number(get(params, "wsId", 0), 0)
+    imut col = {}
+    imut vars = build_merged_vars(&app.ws, col, {})
+    imut payload = interpolate_vars(str(get(params, "message", "")), vars)
+    imut is_bin = get(params, "isBinary", false) == true
+    return {ok: lpost_os.ws_client_send(ws_id, payload, is_bin), sent: payload}
+  }
+
+  if method == "ws.close" {
+    imut ws_id = Number(get(params, "wsId", 0), 0)
+    return {ok: lpost_os.ws_client_close(ws_id)}
+  }
+
+  if method == "sse.connect" {
+    imut col = find_collection_for_req(get(app.ws, "collections", []), str(get(params, "collectionId", "")), "")
+    imut vars = build_merged_vars(&app.ws, col, {})
+    mut url = build_effective_url(str(get(params, "url", "")), get(params, "params", []), [], vars)
+    imut meth = str(get(params, "method", "GET")).upper()
+    mut hdrs = []
+    for h in get(params, "headers", []) {
+      if type(h) == "Object" and get(h, "enabled", true) != false and str(get(h, "key", "")).trim() != "" {
+        hdrs.push({key: interpolate_vars(str(h.key).trim(), vars), value: interpolate_vars(str(get(h, "value", "")), vars), enabled: true})
+      }
+    }
+    mut extra = {}
+    apply_auth_config(get(params, "auth", {type: "noauth"}), get(col, "auth", {type: "noauth"}), meth, &url, &hdrs, &extra, vars)
+    imut body = interpolate_vars(str(get(params, "body", "")), vars)
+    imut sid = lpost_os.sse_connect(url, meth, hdrs, body, get(app.prefs, "verifySsl", true) != false)
+    return {ok: true, sseId: sid, url: url}
+  }
+
+  if method == "sse.close" {
+    imut sid = Number(get(params, "sseId", 0), 0)
+    return {ok: lpost_os.sse_close(sid)}
+  }
+
+  if method == "import.auto" {
+    imut res = auto_import_payload(str(get(params, "content", "")))
+    if get(res, "ok", false) and get(params, "saveToWorkspace", true) {
+      if res.kind == "collection" {
+        app.ws.collections.push(res.collection)
+        persist_workspace_state(&app.ws)
+      } else if res.kind == "environment" {
+        app.ws.environments.push(res.environment)
+        app.ws["activeEnvironmentId"] = str(res.environment.id)
+        persist_workspace_state(&app.ws)
+      }
+    }
+    return res
+  }
+
+  if method == "import.file" {
+    mut p = str(get(params, "path", "")).trim()
+    if p == "" {
+      imut picked = lpost_os.dialog_open({title: "Import Collection, Environment, OpenAPI, or HAR", files: true, folders: false, multiple: false})
+      if len(picked) > 0 { p = str(picked[0]) }
+    }
+    if p == "" or not fs.exists(p) { return {ok: false, cancelled: p == "", error: "File not selected"} }
+    imut raw = read_file(p)
+    imut res = auto_import_payload(raw)
+    if get(res, "ok", false) {
+      if res.kind == "collection" {
+        app.ws.collections.push(res.collection)
+        persist_workspace_state(&app.ws)
+      } else if res.kind == "environment" {
+        app.ws.environments.push(res.environment)
+        app.ws["activeEnvironmentId"] = str(res.environment.id)
+        persist_workspace_state(&app.ws)
+      }
+    }
+    return res
+  }
+
+  if method == "export.collection" {
+    imut cid = str(get(params, "collectionId", ""))
+    mut found = false
+    mut col_obj = {}
+    for c in app.ws.collections {
+      if str(get(c, "id", "")) == cid { found = true; col_obj = c }
+    }
+    if not found { return {ok: false, error: "Collection not found"} }
+    imut pm_json = lpost_os.json_stringify(export_postman_collection_v21(col_obj), true) + "\n"
+    if get(params, "saveDialog", false) {
+      imut clean_n = str(get(col_obj, "name", "collection")).replace(" ", "_") + ".postman_collection.json"
+      imut out_p = lpost_os.dialog_save({title: "Export Postman Collection v2.1", defaultName: clean_n})
+      if out_p != "" {
+        write_file(out_p, pm_json)
+        return {ok: true, savedPath: out_p, json: pm_json}
+      }
+      return {ok: false, cancelled: true}
+    }
+    return {ok: true, json: pm_json}
+  }
+
+  if method == "export.environment" {
+    imut eid = str(get(params, "environmentId", ""))
+    mut found = false
+    mut env_obj = {}
+    for e in app.ws.environments {
+      if str(get(e, "id", "")) == eid { found = true; env_obj = e }
+    }
+    if not found { return {ok: false, error: "Environment not found"} }
+    imut pm_json = lpost_os.json_stringify(export_postman_environment(env_obj), true) + "\n"
+    if get(params, "saveDialog", false) {
+      imut clean_n = str(get(env_obj, "name", "environment")).replace(" ", "_") + ".postman_environment.json"
+      imut out_p = lpost_os.dialog_save({title: "Export Postman Environment", defaultName: clean_n})
+      if out_p != "" {
+        write_file(out_p, pm_json)
+        return {ok: true, savedPath: out_p, json: pm_json}
+      }
+      return {ok: false, cancelled: true}
+    }
+    return {ok: true, json: pm_json}
+  }
+
+  if method == "docs.markdown" {
+    imut cid = str(get(params, "collectionId", ""))
+    for c in app.ws.collections {
+      if str(get(c, "id", "")) == cid {
+        return {ok: true, markdown: generate_collection_markdown_docs(c), name: str(get(c, "name", ""))}
+      }
+    }
+    return {ok: false, error: "Collection not found"}
+  }
+
+  if method == "codegen.generate" {
+    imut lang = str(get(params, "language", "curl"))
+    imut req = get(params, "request", {})
+    return {ok: true, language: lang, code: generate_code_snippet(&app.ws, lang, req)}
+  }
+
+  if method == "runner.run" {
+    imut summary = run_collection_suite(&app.ws, app.prefs, params)
+    persist_workspace_state(&app.ws)
+    mut out = summary
+    out["ws"] = app.ws
+    return out
+  }
+
+  if method == "mock.start" {
+    return start_local_mock(&app, str(get(params, "name", "")), str(get(params, "collectionId", "")), Number(get(params, "port", 0), 0))
+  }
+
+  if method == "mock.stop" {
+    return stop_local_mock(&app, str(get(params, "mockId", "")))
+  }
+
+  if method == "mock.list" {
+    return {ok: true, mocks: serialize_live_mocks(&app)}
+  }
+
+  if method == "dialog.pickFile" {
+    imut picked = lpost_os.dialog_open({
+      title: str(get(params, "title", "Select File")),
+      files: true,
+      folders: false,
+      multiple: false
+    })
+    if len(picked) > 0 {
+      imut fp = str(picked[0])
+      mut content = ""
+      if get(params, "readText", false) and fs.exists(fp) {
+        try { content = read_file(fp) } catch _ {}
+      }
+      return {ok: true, path: fp, content: content}
+    }
+    return {ok: false, cancelled: true}
+  }
+
+  if method == "clipboard.get" {
+    return {ok: true, text: lpost_os.clipboard_get()}
+  }
+
+  if method == "clipboard.set" {
+    return {ok: lpost_os.clipboard_set(str(get(params, "text", "")))}
+  }
+
+  if method == "timelapse.snapshot" {
+    return capture_timelapse_frame(&app, str(get(params, "label", "manual")))
+  }
+
+  if method == "timelapse.setSeq" {
+    app.snap_seq = Number(get(params, "seq", app.snap_seq), app.snap_seq)
+    return {ok: true, seq: app.snap_seq}
+  }
+
+  return {ok: false, error: "Unknown RPC method: {method}"}
+}
+
+fn handle_ws_rpc(&app, &client, msg: Object) {
+  imut req_id = get(msg, "id", 0)
+  imut method = str(get(msg, "method", ""))
+  imut params = get(msg, "params", {})
+  mut result = {ok: false}
+  try {
+    result = execute_rpc_method(&app, method, params)
+  } catch err {
+    result = {ok: false, error: str(err)}
+  }
+  ws_send_client(client, {id: req_id, result: result})
+}
+
+fn handle_http_request(&app, &client, head: str, body_bytes: Bytes) {
+  imut lines = head.split("\r\n")
+  if len(lines) == 0 {
+    client.sock.close()
+    return
+  }
+  imut parts = lines[0].split(" ")
+  if len(parts) < 2 {
+    client.sock.close()
+    return
+  }
+  imut meth = parts[0].upper()
+  mut target = parts[1]
+  imut qi = target.index_of("?")
+  if qi >= 0 { target = target.slice(0, qi) }
+
+  // Check WebSocket upgrade
+  mut ws_key = ""
+  for ln in lines {
+    if ln.lower().starts_with("sec-websocket-key:") {
+      ws_key = ln.slice(18).trim()
+    }
+  }
+  if ws_key != "" {
+    imut accept = lpost_os.ws_accept_key(ws_key)
+    imut hs = "HTTP/1.1 101 Switching Protocols\r\n" +
+              "Upgrade: websocket\r\n" +
+              "Connection: Upgrade\r\n" +
+              "Sec-WebSocket-Accept: {accept}\r\n\r\n"
+    client.sock.send(Bytes(hs))
+    client.is_ws = true
+    client.buf = body_bytes
+    ws_send_client(client, build_init_payload(&app))
+    return
+  }
+
+  // Dev / Automation HTTP endpoints
+  if meth == "POST" and target == "/__lpost/snapshot" {
+    imut p = lpost_os.json_parse(body_bytes.decode(), {})
+    imut snap = capture_timelapse_frame(&app, str(get(p, "label", "step")))
+    send_http_response(client.sock, 200, "OK", "application/json", lpost_os.json_stringify(snap))
+    return
+  }
+  if meth == "POST" and target == "/__lpost/eval" {
+    imut p = lpost_os.json_parse(body_bytes.decode(), {})
+    imut ok = app.win_id > 0 and lpost_os.window_eval(app.win_id, str(get(p, "js", ""))) or false
+    send_http_response(client.sock, 200, "OK", "application/json", lpost_os.json_stringify({ok: ok}))
+    return
+  }
+  if meth == "POST" and target == "/__lpost/rpc" {
+    imut p = lpost_os.json_parse(body_bytes.decode(), {})
+    imut res = execute_rpc_method(&app, str(get(p, "method", "")), get(p, "params", {}))
+    send_http_response(client.sock, 200, "OK", "application/json", lpost_os.json_stringify(res))
+    return
+  }
+
+  // Static UI asset serving
+  mut rel = target
+  if rel == "/" { rel = "/index.html" }
+  if rel.contains("..") {
+    send_http_response(client.sock, 403, "Forbidden", "text/plain", "Forbidden")
+    return
+  }
+
+  mut fpath = "{app.app_dir}/ui{rel}"
+  if rel.starts_with("/resources/") {
+    fpath = "{app.app_dir}{rel}"
+  }
+  if fs.exists(fpath) and not fs.is_dir(fpath) {
+    send_http_response(client.sock, 200, "OK", content_type_for(fpath), fs.read_bytes(fpath))
+  } else {
+    send_http_response(client.sock, 404, "Not Found", "text/plain", "Not Found: {rel}")
+  }
+}
+
+fn step_async_engines(&app) {
+  // 1. Completed async HTTP requests
+  imut done_http = lpost_os.http_poll()
+  if len(done_http) > 0 {
+    for raw_r in done_http {
+      imut key = str(int(get(raw_r, "reqId", 0)))
+      if has(app.inflight_http, key) {
+        imut meta = app.inflight_http[key]
+        mut next_map = {}
+        for ik, iv in app.inflight_http {
+          if ik != key { next_map[ik] = iv }
+        }
+        app.inflight_http = next_map
+        imut final_resp = finalize_http_response(&app.ws, meta.req, meta.col, meta.prep, raw_r, 0, 1)
+        persist_workspace_state(&app.ws)
+        ws_broadcast(&app, {
+          type: "http_response",
+          asyncReqId: meta.reqId,
+          tabId: meta.tabId,
+          response: final_resp,
+          ws: app.ws
+        })
+      }
+    }
+  }
+
+  // 2. Live WebSocket client events
+  imut ws_evs = lpost_os.ws_client_poll()
+  if len(ws_evs) > 0 {
+    for ev in ws_evs {
+      ws_broadcast(&app, {type: "ws_event", event: ev})
+    }
+  }
+
+  // 3. Live SSE stream events
+  imut sse_evs = lpost_os.sse_poll()
+  if len(sse_evs) > 0 {
+    for ev in sse_evs {
+      ws_broadcast(&app, {type: "sse_event", event: ev})
+    }
+  }
+
+  // 4. Built-in local Mock Servers
+  imut mock_hits = step_mock_servers(&app)
+  if len(mock_hits) > 0 {
+    for mh in mock_hits {
+      ws_broadcast(&app, {type: "mock_hit", mockId: mh.mockId, hit: mh.hit, hits: mh.hits})
+    }
+  }
+}
+
+fn step_server(&app) {
+  step_async_engines(&app)
+
+  for sock in app.server_sock.accept() {
+    app.clients.push({sock: sock, is_ws: false, buf: Bytes()})
+  }
+
+  if len(app.clients) == 0 { return }
+
+  mut i = 0
+  while i < len(app.clients) {
+    mut c = app.clients[i]
+    if c.sock.is_open() {
+      imut chunk = c.sock.receive()
+      if len(chunk) > 0 {
+        c.buf = c.buf + chunk
+      }
+      if not c.is_ws and len(c.buf) > 0 {
+        imut raw_txt = c.buf.decode()
+        imut sep_idx = raw_txt.index_of("\r\n\r\n")
+        if sep_idx >= 0 {
+          imut head = raw_txt.slice(0, sep_idx)
+          imut head_byte_len = len(Bytes(head + "\r\n\r\n"))
+          imut rest = c.buf.slice(head_byte_len)
+          mut need_len = 0
+          for hln in head.split("\r\n") {
+            if hln.lower().starts_with("content-length:") {
+              need_len = Number(hln.slice(15).trim(), 0)
+            }
+          }
+          if len(rest) >= need_len {
+            handle_http_request(&app, &c, head, rest)
+          }
+        }
+      }
+      if c.is_ws and len(c.buf) > 0 {
+        imut dec = lpost_os.ws_decode(c.buf)
+        if dec.consumed > 0 {
+          c.buf = c.buf.slice(dec.consumed)
+          for fr in dec.frames {
+            if fr.opcode == 8 {
+              c.sock.close()
+            } else if fr.opcode == 9 {
+              c.sock.send(lpost_os.ws_encode(fr.data, 10))
+            } else if fr.opcode == 1 and fr.text != "" {
+              try {
+                imut msg = lpost_os.json_parse(fr.text, {})
+                handle_ws_rpc(&app, &c, msg)
+              } catch err {
+                print("lpost rpc error:", err)
+              }
+            }
+          }
+        }
+      }
+    }
+    app.clients[i] = c
+    i += 1
+  }
+
+  app.clients = app.clients.filter(fn(c) => c.sock.is_open())
+}
+
+fn scan_ui_mtimes(ui_dir: str): Object {
+  mut m = {}
+  if not fs.exists(ui_dir) { return m }
+  for name in fs.list_dir(ui_dir) {
+    imut full = "{ui_dir}/{name}"
+    if not fs.is_dir(full) {
+      m[name] = lpost_os.mtime_ms(full)
+    }
+  }
+  return m
+}
+
+fn poll_hot_reload(&app) {
+  imut t = now()
+  if t - app.last_hot_check < 0.15 { return }
+  app.last_hot_check = t
+
+  mut lube_changed = str[]
+  try {
+    lube_changed = hot_reload()
+  } catch err {
+    print("hot_reload error:", err)
+  }
+  if len(lube_changed) > 0 {
+    app.hot_count += 1
+    if app.win_id > 0 {
+      try { lpost_os.menu_set(build_native_menus()) } catch _ {}
+    }
+    ws_broadcast(&app, build_init_payload(&app))
+  }
+
+  imut cur_ui = scan_ui_mtimes("{app.app_dir}/ui")
+  mut css_changed = str[]
+  mut js_changed = str[]
+  for fname, mt in cur_ui {
+    imut prev_mt = get(app.ui_mtimes, fname, 0)
+    if not has(app.ui_mtimes, fname) or mt > prev_mt {
+      if fname.ends_with(".css") {
+        css_changed.push(fname)
+      } else {
+        js_changed.push(fname)
+      }
+    }
+  }
+  app.ui_mtimes = cur_ui
+
+  if len(css_changed) > 0 and len(js_changed) == 0 {
+    app.hot_count += 1
+    ws_broadcast(&app, {type: "hot_reload", target: "css", files: css_changed, count: app.hot_count})
+  } else if len(js_changed) > 0 {
+    app.hot_count += 1
+    if app.win_id > 0 {
+      lpost_os.window_action(app.win_id, "reload")
+    } else {
+      ws_broadcast(&app, {type: "hot_reload", target: "ui", files: js_changed + css_changed, count: app.hot_count})
+    }
+  }
+}

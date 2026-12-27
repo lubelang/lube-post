@@ -1,0 +1,295 @@
+// codegen.lube - 11-Language Ready-to-Run Code Snippet Generator (Lube, cURL, JS, Node, Python, Go, Rust, C, Swift, PHP, HTTPie)
+import lpost_os
+import "http_engine"
+
+fn esc_sq(s: str): str {
+  return s.replace("'", "'\\''")
+}
+
+fn esc_dq(s: str): str {
+  return s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r")
+}
+
+fn prepare_codegen_parts(&ws, req: Object): Object {
+  imut col = find_collection_for_req(get(ws, "collections", []), str(get(req, "collectionId", "")), str(get(req, "id", "")))
+  imut vars = build_merged_vars(&ws, col, {})
+  imut proto = str(get(req, "protocol", "http")).lower()
+  mut meth = str(get(req, "method", "GET")).upper()
+  if proto == "graphql" or proto == "grpc" { meth = "POST" }
+  mut url = build_effective_url(str(get(req, "url", "")), get(req, "params", []), get(req, "pathVars", []), vars)
+  mut hdrs = []
+  for h in get(req, "headers", []) {
+    if type(h) == "Object" and get(h, "enabled", true) != false and str(get(h, "key", "")).trim() != "" {
+      hdrs.push({key: interpolate_vars(str(h.key).trim(), vars), value: interpolate_vars(str(get(h, "value", "")), vars), enabled: true})
+    }
+  }
+  mut extra = {}
+  apply_auth_config(get(req, "auth", {type: "inherit"}), get(col, "auth", {type: "noauth"}), meth, &url, &hdrs, &extra, vars)
+
+  imut b = get(req, "body", {mode: "none"})
+  mut bm = str(get(b, "mode", "none")).lower()
+  if proto == "graphql" { bm = "graphql" }
+  mut body_str = ""
+  if bm == "raw" {
+    body_str = interpolate_vars(str(get(b, "raw", "")), vars)
+  } else if bm == "graphql" {
+    imut gq = get(b, "graphql", {})
+    imut vobj = lpost_os.json_parse(interpolate_vars(str(get(gq, "variables", "\{\}")), vars), {})
+    body_str = lpost_os.json_stringify({query: interpolate_vars(str(get(gq, "query", "")), vars), variables: vobj})
+    upsert_header_list(&hdrs, "Content-Type", "application/json")
+  } else if bm == "urlencoded" {
+    mut up = str[]
+    for p in get(b, "urlencoded", []) {
+      if type(p) == "Object" and get(p, "enabled", true) != false and str(get(p, "key", "")).trim() != "" {
+        up.push(url_encode_comp(interpolate_vars(str(p.key), vars)) + "=" + url_encode_comp(interpolate_vars(str(get(p, "value", "")), vars)))
+      }
+    }
+    body_str = up.join("&")
+    upsert_header_list(&hdrs, "Content-Type", "application/x-www-form-urlencoded")
+  }
+  return {method: meth, url: url, headers: hdrs, bodyMode: bm, body: body_str, formdata: get(b, "formdata", [])}
+}
+
+fn generate_code_snippet(&ws, lang: str, req: Object): str {
+  imut p = prepare_codegen_parts(&ws, req)
+  imut m = p.method
+  imut u = p.url
+
+  if lang == "lube" {
+    mut lines = [
+      "// Lube Native HTTP Request (`lube request.lube`)",
+      "import lpost_os",
+      "",
+      "imut resp = lpost_os.http_request(\{",
+      "  method: \"" + esc_dq(m) + "\",",
+      "  url: \"" + esc_dq(u) + "\","
+    ]
+    if len(p.headers) > 0 {
+      lines.push("  headers: [")
+      for h in p.headers {
+        lines.push("    \{key: \"" + esc_dq(h.key) + "\", value: \"" + esc_dq(h.value) + "\"\},")
+      }
+      lines.push("  ],")
+    }
+    if p.body != "" {
+      lines.push("  bodyMode: \"raw\",")
+      lines.push("  body: \"" + esc_dq(p.body) + "\"")
+    } else {
+      lines.push("  bodyMode: \"none\"")
+    }
+    lines.push("\})")
+    lines.push("print(resp.status, resp.statusText, \"in\", resp.timings.totalMs, \"ms\")")
+    lines.push("print(resp.body)")
+    return lines.join("\n")
+  }
+
+  if lang == "curl" {
+    mut lines = ["curl --location --request " + m + " '" + esc_sq(u) + "'"]
+    for h in p.headers {
+      lines.push("  --header '" + esc_sq(h.key + ": " + h.value) + "'")
+    }
+    if p.bodyMode == "formdata" {
+      for fp in p.formdata {
+        if get(fp, "enabled", true) == false { continue }
+        if str(get(fp, "type", "text")) == "file" {
+          lines.push("  --form '" + esc_sq(str(fp.key)) + "=@\"" + esc_dq(str(get(fp, "filePath", ""))) + "\"'")
+        } else {
+          lines.push("  --form '" + esc_sq(str(fp.key) + "=" + str(get(fp, "value", ""))) + "'")
+        }
+      }
+    } else if p.body != "" {
+      lines.push("  --data-raw '" + esc_sq(p.body) + "'")
+    }
+    return lines.join(" \\\n")
+  }
+
+  if lang == "javascript_fetch" {
+    mut lines = ["const response = await fetch(\"" + esc_dq(u) + "\", \{", "  method: \"" + m + "\","]
+    if len(p.headers) > 0 {
+      lines.push("  headers: \{")
+      for h in p.headers {
+        lines.push("    \"" + esc_dq(h.key) + "\": \"" + esc_dq(h.value) + "\",")
+      }
+      lines.push("  \},")
+    }
+    if p.body != "" {
+      lines.push("  body: \"" + esc_dq(p.body) + "\",")
+    }
+    lines.push("\});")
+    lines.push("const data = await response.text();")
+    lines.push("console.log(response.status, data);")
+    return lines.join("\n")
+  }
+
+  if lang == "nodejs_axios" {
+    mut lines = [
+      "import axios from 'axios';",
+      "",
+      "const res = await axios.request(\{",
+      "  method: '" + m.lower() + "',",
+      "  url: '" + esc_sq(u) + "',"
+    ]
+    if len(p.headers) > 0 {
+      lines.push("  headers: \{")
+      for h in p.headers {
+        lines.push("    '" + esc_sq(h.key) + "': '" + esc_sq(h.value) + "',")
+      }
+      lines.push("  \},")
+    }
+    if p.body != "" {
+      lines.push("  data: \"" + esc_dq(p.body) + "\"")
+    }
+    lines.push("\});")
+    lines.push("console.log(res.status, res.data);")
+    return lines.join("\n")
+  }
+
+  if lang == "python_requests" {
+    mut lines = [
+      "import requests",
+      "",
+      "url = \"" + esc_dq(u) + "\"",
+      "headers = \{"
+    ]
+    for h in p.headers {
+      lines.push("    \"" + esc_dq(h.key) + "\": \"" + esc_dq(h.value) + "\",")
+    }
+    lines.push("\}")
+    if p.body != "" {
+      lines.push("payload = \"" + esc_dq(p.body) + "\"")
+      lines.push("response = requests.request(\"" + m + "\", url, headers=headers, data=payload)")
+    } else {
+      lines.push("response = requests.request(\"" + m + "\", url, headers=headers)")
+    }
+    lines.push("print(response.status_code, response.text)")
+    return lines.join("\n")
+  }
+
+  if lang == "go_native" {
+    mut lines = [
+      "package main",
+      "",
+      "import (",
+      "\t\"fmt\"",
+      "\t\"io\"",
+      "\t\"net/http\""
+    ]
+    if p.body != "" { lines.push("\t\"strings\"") }
+    lines.push(")")
+    lines.push("")
+    lines.push("func main() \{")
+    if p.body != "" {
+      lines.push("\tbody := strings.NewReader(\"" + esc_dq(p.body) + "\")")
+      lines.push("\treq, _ := http.NewRequest(\"" + m + "\", \"" + esc_dq(u) + "\", body)")
+    } else {
+      lines.push("\treq, _ := http.NewRequest(\"" + m + "\", \"" + esc_dq(u) + "\", nil)")
+    }
+    for h in p.headers {
+      lines.push("\treq.Header.Add(\"" + esc_dq(h.key) + "\", \"" + esc_dq(h.value) + "\")")
+    }
+    lines.push("\tres, err := http.DefaultClient.Do(req)")
+    lines.push("\tif err != nil \{ panic(err) \}")
+    lines.push("\tdefer res.Body.Close()")
+    lines.push("\traw, _ := io.ReadAll(res.Body)")
+    lines.push("\tfmt.Println(res.Status, string(raw))")
+    lines.push("\}")
+    return lines.join("\n")
+  }
+
+  if lang == "rust_reqwest" {
+    mut lines = [
+      "#[tokio::main]",
+      "async fn main() -> Result<(), Box<dyn std::error::Error>> \{",
+      "    let client = reqwest::Client::new();",
+      "    let res = client.request(reqwest::Method::from_bytes(b\"" + m + "\")?, \"" + esc_dq(u) + "\")"
+    ]
+    for h in p.headers {
+      lines.push("        .header(\"" + esc_dq(h.key) + "\", \"" + esc_dq(h.value) + "\")")
+    }
+    if p.body != "" {
+      lines.push("        .body(\"" + esc_dq(p.body) + "\")")
+    }
+    lines.push("        .send().await?;")
+    lines.push("    println!(\"\{\} \{\}\", res.status(), res.text().await?);")
+    lines.push("    Ok(())")
+    lines.push("\}")
+    return lines.join("\n")
+  }
+
+  if lang == "c_libcurl" {
+    mut lines = [
+      "#include <curl/curl.h>",
+      "",
+      "int main(void) \{",
+      "    CURL *curl = curl_easy_init();",
+      "    if (!curl) return 1;",
+      "    curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, \"" + m + "\");",
+      "    curl_easy_setopt(curl, CURLOPT_URL, \"" + esc_dq(u) + "\");",
+      "    struct curl_slist *headers = NULL;"
+    ]
+    for h in p.headers {
+      lines.push("    headers = curl_slist_append(headers, \"" + esc_dq(h.key + ": " + h.value) + "\");")
+    }
+    lines.push("    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);")
+    if p.body != "" {
+      lines.push("    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, \"" + esc_dq(p.body) + "\");")
+    }
+    lines.push("    CURLcode res = curl_easy_perform(curl);")
+    lines.push("    curl_slist_free_all(headers);")
+    lines.push("    curl_easy_cleanup(curl);")
+    lines.push("    return (int)res;")
+    lines.push("\}")
+    return lines.join("\n")
+  }
+
+  if lang == "swift_urlsession" {
+    mut lines = [
+      "import Foundation",
+      "",
+      "var request = URLRequest(url: URL(string: \"" + esc_dq(u) + "\")!)",
+      "request.httpMethod = \"" + m + "\""
+    ]
+    for h in p.headers {
+      lines.push("request.addValue(\"" + esc_dq(h.value) + "\", forHTTPHeaderField: \"" + esc_dq(h.key) + "\")")
+    }
+    if p.body != "" {
+      lines.push("request.httpBody = \"" + esc_dq(p.body) + "\".data(using: .utf8)")
+    }
+    lines.push("let (data, response) = try await URLSession.shared.data(for: request)")
+    lines.push("print(response, String(data: data, encoding: .utf8) ?? \"\")")
+    return lines.join("\n")
+  }
+
+  if lang == "php_curl" {
+    mut lines = [
+      "<?php",
+      "$ch = curl_init('" + esc_sq(u) + "');",
+      "curl_setopt($ch, CURLOPT_CUSTOMREQUEST, '" + m + "');",
+      "curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);"
+    ]
+    if len(p.headers) > 0 {
+      lines.push("curl_setopt($ch, CURLOPT_HTTPHEADER, [")
+      for h in p.headers {
+        lines.push("  '" + esc_sq(h.key + ": " + h.value) + "',")
+      }
+      lines.push("]);")
+    }
+    if p.body != "" {
+      lines.push("curl_setopt($ch, CURLOPT_POSTFIELDS, \"" + esc_dq(p.body) + "\");")
+    }
+    lines.push("$resp = curl_exec($ch);")
+    lines.push("curl_close($ch);")
+    lines.push("echo $resp;")
+    return lines.join("\n")
+  }
+
+  // shell_httpie
+  mut hparts = ["http " + m + " '" + esc_sq(u) + "'"]
+  for h in p.headers {
+    hparts.push("  '" + esc_sq(h.key + ":" + h.value) + "'")
+  }
+  if p.body != "" {
+    return "printf '%s' '" + esc_sq(p.body) + "' | \\\n" + hparts.join(" \\\n")
+  }
+  return hparts.join(" \\\n")
+}

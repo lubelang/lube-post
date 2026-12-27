@@ -1,0 +1,993 @@
+// http_engine.lube - Variable Interpolation, 11 Auth Modes, Cookie Jar, Pre/Post pm.* Scripts, GraphQL & gRPC
+import fs
+import sys
+import lpost_os
+
+fn b64url_from_b64(b64: str): str {
+  mut s = b64.replace("+", "-").replace("/", "_")
+  while s.ends_with("=") {
+    s = s.slice(0, len(s) - 1)
+  }
+  return s
+}
+
+fn url_encode_comp(raw: str): str {
+  imut b = Bytes(raw)
+  imut hex = "0123456789ABCDEF"
+  mut out = ""
+  mut i = 0
+  while i < len(b) {
+    imut c = b[i]
+    imut safe = (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 45 or c == 95 or c == 46 or c == 126
+    if safe {
+      mut one = Bytes()
+      one.push(c)
+      out += one.decode()
+    } else {
+      imut hi = int(c / 16)
+      imut lo = c % 16
+      out += "%" + hex.slice(hi, hi + 1) + hex.slice(lo, lo + 1)
+    }
+    i += 1
+  }
+  return out
+}
+
+fn list_vars_to_map(items: List): Object {
+  mut m = {}
+  if type(items) != "List" { return m }
+  for it in items {
+    if type(it) != "Object" { continue }
+    if get(it, "enabled", true) == false { continue }
+    imut k = str(get(it, "key", "")).trim()
+    if k != "" {
+      m[k] = str(get(it, "value", get(it, "initial", "")))
+    }
+  }
+  return m
+}
+
+fn apply_map_updates_to_list(orig: List, updated: Object): List {
+  mut res = []
+  mut seen = {}
+  if type(orig) == "List" {
+    for it in orig {
+      if type(it) != "Object" { continue }
+      imut k = str(get(it, "key", ""))
+      if k == "" { continue }
+      if get(it, "enabled", true) == false {
+        res.push(it)
+        seen[k] = true
+      } else if has(updated, k) {
+        mut copy = {}
+        for ck, cv in it { copy[ck] = cv }
+        copy["value"] = str(updated[k])
+        res.push(copy)
+        seen[k] = true
+      }
+      // If enabled key was deleted via pm.*.unset(k), omit it!
+    }
+  }
+  if type(updated) == "Object" {
+    for uk, uv in updated {
+      if not has(seen, uk) {
+        res.push({key: uk, initial: str(uv), value: str(uv), type: "default", enabled: true})
+      }
+    }
+  }
+  return res
+}
+
+fn find_collection_for_req(collections: List, col_id: str, req_id: str): Object {
+  for col in collections {
+    if col_id != "" and str(get(col, "id", "")) == col_id { return col }
+    if req_id != "" and collection_contains_req(get(col, "items", []), req_id) { return col }
+  }
+  return {}
+}
+
+fn collection_contains_req(items: List, req_id: str): Bool {
+  if type(items) != "List" { return false }
+  for it in items {
+    if str(get(it, "id", "")) == req_id { return true }
+    if str(get(it, "kind", "")) == "folder" {
+      if collection_contains_req(get(it, "items", []), req_id) { return true }
+    }
+  }
+  return false
+}
+
+fn dynamic_var_value(name: str): str {
+  imut ts = int(time())
+  imut h = lpost_os.md5_hex("{ts}-{now()}")
+  if name == "$timestamp" { return str(ts) }
+  if name == "$isoTimestamp" { return "{ts}000" }
+  if name == "$guid" or name == "$randomUUID" {
+    return h.slice(0, 8) + "-" + h.slice(8, 12) + "-4" + h.slice(13, 16) + "-a" + h.slice(17, 20) + "-" + h.slice(20, 32)
+  }
+  if name == "$randomInt" { return str(int(now() * 1000) % 1000) }
+  if name == "$randomEmail" { return "dev_" + h.slice(0, 6) + "@lubecode.org" }
+  if name == "$randomFullName" { return "Ada Lovelace" }
+  if name == "$randomColor" { return "#" + h.slice(0, 6) }
+  if name == "$randomIP" { return "10.24." + str(ts % 250) + "." + str((ts * 7) % 250 + 1) }
+  if name == "$randomBoolean" {
+    if (ts % 2) == 0 { return "true" }
+    return "false"
+  }
+  return ""
+}
+
+fn build_merged_vars(&ws, col: Object, local_vars: Object): Object {
+  mut merged = {}
+  for k, v in list_vars_to_map(get(ws, "globals", [])) { merged[k] = v }
+  if type(col) == "Object" {
+    for k, v in list_vars_to_map(get(col, "variables", [])) { merged[k] = v }
+  }
+  imut env_id = str(get(ws, "activeEnvironmentId", ""))
+  if env_id != "" and env_id != "none" {
+    for env in get(ws, "environments", []) {
+      if str(get(env, "id", "")) == env_id {
+        for k, v in list_vars_to_map(get(env, "values", [])) { merged[k] = v }
+      }
+    }
+  }
+  for it in get(ws, "vault", []) {
+    if get(it, "enabled", true) != false {
+      imut vk = str(get(it, "key", "")).trim()
+      if vk != "" { merged["vault:" + vk] = str(get(it, "value", "")) }
+    }
+  }
+  if type(local_vars) == "Object" {
+    for k, v in local_vars { merged[k] = str(v) }
+  }
+  return merged
+}
+
+fn interpolate_vars(input: str, vars: Object): str {
+  if not input.contains("\{\{") { return input }
+  mut out = ""
+  mut pos = 0
+  imut n = len(input)
+  while pos < n {
+    imut rest = input.slice(pos)
+    imut open_rel = rest.index_of("\{\{")
+    if open_rel < 0 {
+      out += rest
+      break
+    }
+    out += rest.slice(0, open_rel)
+    imut after_open = rest.slice(open_rel + 2)
+    imut close_rel = after_open.index_of("\}\}")
+    if close_rel < 0 {
+      out += rest.slice(open_rel)
+      break
+    }
+    imut key = after_open.slice(0, close_rel).trim()
+    if key.starts_with("$") {
+      imut dv = dynamic_var_value(key)
+      if dv != "" { out += dv }
+      else { out += "\{\{" + key + "\}\}" }
+    } else if has(vars, key) {
+      out += str(vars[key])
+    } else {
+      out += "\{\{" + key + "\}\}"
+    }
+    pos += open_rel + 2 + close_rel + 2
+  }
+  return out
+}
+
+fn extract_host_from_url(u: str): str {
+  mut s = u
+  imut p = s.index_of("://")
+  if p >= 0 { s = s.slice(p + 3) }
+  imut sl = s.index_of("/")
+  if sl >= 0 { s = s.slice(0, sl) }
+  imut q = s.index_of("?")
+  if q >= 0 { s = s.slice(0, q) }
+  imut col = s.index_of(":")
+  if col >= 0 { s = s.slice(0, col) }
+  return s.lower()
+}
+
+fn build_effective_url(raw_url: str, params: List, path_vars: List, vars: Object): str {
+  mut u = interpolate_vars(raw_url.trim(), vars)
+  if u == "" { return "" }
+  if not u.contains("://") and not u.starts_with("http") and not u.starts_with("ws") {
+    u = "http://" + u
+  }
+
+  // Apply :path variables
+  if type(path_vars) == "List" {
+    for pv in path_vars {
+      if type(pv) != "Object" or get(pv, "enabled", true) == false { continue }
+      imut pk = str(get(pv, "key", "")).trim()
+      if pk != "" {
+        imut pval = url_encode_comp(interpolate_vars(str(get(pv, "value", "")), vars))
+        u = u.replace(":" + pk, pval)
+      }
+    }
+  }
+
+  // Apply enabled query params
+  mut qparts = str[]
+  if type(params) == "List" {
+    for qp in params {
+      if type(qp) != "Object" or get(qp, "enabled", true) == false { continue }
+      imut qk = interpolate_vars(str(get(qp, "key", "")).trim(), vars)
+      if qk == "" { continue }
+      imut qv = interpolate_vars(str(get(qp, "value", "")), vars)
+      qparts.push(url_encode_comp(qk) + "=" + url_encode_comp(qv))
+    }
+  }
+  if len(qparts) > 0 {
+    // If raw_url did not already contain these exact query params, append cleanly
+    imut qstr = qparts.join("&")
+    if u.contains("?") {
+      if not u.ends_with("?") and not u.ends_with("&") { u += "&" }
+      u += qstr
+    } else {
+      u += "?" + qstr
+    }
+  }
+  return u
+}
+
+fn sign_jwt_hs256(secret: str, payload_json: str, header_json: str = ""): str {
+  mut hdr = header_json.trim()
+  if hdr == "" { hdr = "\{\"alg\":\"HS256\",\"typ\":\"JWT\"\}" }
+  mut pay = payload_json.trim()
+  if pay == "" { pay = "\{\"sub\":\"lpost\",\"iat\":" + str(int(time())) + "\}" }
+  imut h64 = b64url_from_b64(lpost_os.base64_encode(hdr))
+  imut p64 = b64url_from_b64(lpost_os.base64_encode(pay))
+  imut signing_input = "{h64}.{p64}"
+  imut sig64 = b64url_from_b64(lpost_os.hmac_sha256_base64(secret, signing_input))
+  return "{signing_input}.{sig64}"
+}
+
+fn upsert_header_list(&hdrs, key: str, val: str) {
+  imut kl = key.lower()
+  mut i = 0
+  while i < len(hdrs) {
+    if str(get(hdrs[i], "key", "")).lower() == kl {
+      hdrs[i] = {key: key, value: val, enabled: true}
+      return
+    }
+    i += 1
+  }
+  hdrs.push({key: key, value: val, enabled: true})
+}
+
+fn apply_auth_config(auth_in: Object, parent_auth: Object, method: str, &url, &hdrs, &spec_extra, vars: Object) {
+  mut auth = auth_in
+  if type(auth) != "Object" { auth = {type: "noauth"} }
+  mut atype = str(get(auth, "type", "noauth")).lower()
+  if atype == "inherit" {
+    if type(parent_auth) == "Object" {
+      auth = parent_auth
+      atype = str(get(auth, "type", "noauth")).lower()
+    } else {
+      atype = "noauth"
+    }
+  }
+  if atype == "noauth" or atype == "none" or atype == "" { return }
+
+  if atype == "bearer" {
+    imut tok = interpolate_vars(str(get(auth, "token", "")), vars)
+    if tok != "" { upsert_header_list(&hdrs, "Authorization", "Bearer {tok}") }
+  } else if atype == "apikey" {
+    imut ak = interpolate_vars(str(get(auth, "key", "")), vars)
+    imut av = interpolate_vars(str(get(auth, "value", "")), vars)
+    imut add_to = str(get(auth, "in", "header")).lower()
+    if ak != "" {
+      if add_to == "query" {
+        if url.contains("?") { url += "&" + url_encode_comp(ak) + "=" + url_encode_comp(av) }
+        else { url += "?" + url_encode_comp(ak) + "=" + url_encode_comp(av) }
+      } else {
+        upsert_header_list(&hdrs, ak, av)
+      }
+    }
+  } else if atype == "basic" {
+    imut u = interpolate_vars(str(get(auth, "username", "")), vars)
+    imut p = interpolate_vars(str(get(auth, "password", "")), vars)
+    imut b64 = lpost_os.base64_encode("{u}:{p}")
+    upsert_header_list(&hdrs, "Authorization", "Basic {b64}")
+  } else if atype == "digest" or atype == "ntlm" {
+    imut u = interpolate_vars(str(get(auth, "username", "")), vars)
+    imut p = interpolate_vars(str(get(auth, "password", "")), vars)
+    spec_extra["userPwd"] = "{u}:{p}"
+    spec_extra["authMode"] = atype
+  } else if atype == "jwt" {
+    imut secret = interpolate_vars(str(get(auth, "secret", "")), vars)
+    imut payload = interpolate_vars(str(get(auth, "payload", "")), vars)
+    imut prefix = interpolate_vars(str(get(auth, "headerPrefix", "Bearer")), vars)
+    imut tok = sign_jwt_hs256(secret, payload)
+    if str(get(auth, "in", "header")).lower() == "query" {
+      imut qn = str(get(auth, "queryParam", "token"))
+      if url.contains("?") { url += "&" + url_encode_comp(qn) + "=" + url_encode_comp(tok) }
+      else { url += "?" + url_encode_comp(qn) + "=" + url_encode_comp(tok) }
+    } else {
+      upsert_header_list(&hdrs, "Authorization", "{prefix} {tok}")
+    }
+  } else if atype == "oauth2" {
+    imut tok = interpolate_vars(str(get(auth, "accessToken", "")), vars)
+    imut prefix = interpolate_vars(str(get(auth, "headerPrefix", "Bearer")), vars)
+    if tok != "" {
+      if str(get(auth, "addTokenTo", "header")).lower() == "query" {
+        if url.contains("?") { url += "&access_token=" + url_encode_comp(tok) }
+        else { url += "?access_token=" + url_encode_comp(tok) }
+      } else {
+        upsert_header_list(&hdrs, "Authorization", "{prefix} {tok}")
+      }
+    }
+  } else if atype == "oauth1" {
+    imut ck = interpolate_vars(str(get(auth, "consumerKey", "")), vars)
+    imut cs = interpolate_vars(str(get(auth, "consumerSecret", "")), vars)
+    imut tk = interpolate_vars(str(get(auth, "token", "")), vars)
+    imut ts_sec = interpolate_vars(str(get(auth, "tokenSecret", "")), vars)
+    imut ts = str(int(time()))
+    imut nonce = lpost_os.md5_hex("{ts}-{now()}").slice(0, 12)
+    mut base_url = url
+    imut qi = base_url.index_of("?")
+    if qi >= 0 { base_url = base_url.slice(0, qi) }
+    mut pstr = "oauth_consumer_key=" + url_encode_comp(ck) +
+               "&oauth_nonce=" + url_encode_comp(nonce) +
+               "&oauth_signature_method=HMAC-SHA1" +
+               "&oauth_timestamp=" + ts
+    if tk != "" { pstr += "&oauth_token=" + url_encode_comp(tk) }
+    pstr += "&oauth_version=1.0"
+    imut base_str = method.upper() + "&" + url_encode_comp(base_url) + "&" + url_encode_comp(pstr)
+    imut sign_key = url_encode_comp(cs) + "&" + url_encode_comp(ts_sec)
+    imut sig = lpost_os.hmac_sha1_base64(sign_key, base_str)
+    mut hdr_val = "OAuth oauth_consumer_key=\"" + url_encode_comp(ck) + "\"," +
+                  "oauth_nonce=\"" + url_encode_comp(nonce) + "\"," +
+                  "oauth_signature=\"" + url_encode_comp(sig) + "\"," +
+                  "oauth_signature_method=\"HMAC-SHA1\"," +
+                  "oauth_timestamp=\"" + ts + "\","
+    if tk != "" { hdr_val += "oauth_token=\"" + url_encode_comp(tk) + "\"," }
+    hdr_val += "oauth_version=\"1.0\""
+    upsert_header_list(&hdrs, "Authorization", hdr_val)
+  } else if atype == "awsv4" {
+    imut ak = interpolate_vars(str(get(auth, "accessKey", "")), vars)
+    imut sk = interpolate_vars(str(get(auth, "secretKey", "")), vars)
+    imut region = interpolate_vars(str(get(auth, "region", "us-east-1")), vars)
+    imut service = interpolate_vars(str(get(auth, "service", "execute-api")), vars)
+    imut sess = interpolate_vars(str(get(auth, "sessionToken", "")), vars)
+    if ak != "" and sk != "" {
+      spec_extra["awsSigV4"] = "aws:amz:{region}:{service}"
+      spec_extra["userPwd"] = "{ak}:{sk}"
+      if sess != "" { upsert_header_list(&hdrs, "X-Amz-Security-Token", sess) }
+    }
+  } else if atype == "hawk" {
+    imut hid = interpolate_vars(str(get(auth, "authId", "")), vars)
+    imut hkey = interpolate_vars(str(get(auth, "authKey", "")), vars)
+    imut ts = str(int(time()))
+    imut nonce = lpost_os.md5_hex("{ts}-{hid}").slice(0, 8)
+    imut host = extract_host_from_url(url)
+    mut res_path = "/"
+    imut p0 = url.index_of("://")
+    mut after = url
+    if p0 >= 0 { after = url.slice(p0 + 3) }
+    imut sl = after.index_of("/")
+    if sl >= 0 { res_path = after.slice(sl) }
+    imut port = url.starts_with("https://") and "443" or "80"
+    imut norm = "hawk.1.header\n{ts}\n{nonce}\n{method.upper()}\n{res_path}\n{host}\n{port}\n\n\n"
+    imut mac = lpost_os.hmac_sha256_base64(hkey, norm)
+    upsert_header_list(&hdrs, "Authorization", "Hawk id=\"{hid}\", ts=\"{ts}\", nonce=\"{nonce}\", mac=\"{mac}\"")
+  }
+}
+
+fn inject_jar_cookies(cookies: List, url: str, &hdrs) {
+  if type(cookies) != "List" or len(cookies) == 0 { return }
+  imut host = extract_host_from_url(url)
+  if host == "" { return }
+  mut pairs = str[]
+  for ck in cookies {
+    if type(ck) != "Object" or get(ck, "enabled", true) == false { continue }
+    imut dom = str(get(ck, "domain", "")).lower().trim()
+    if dom == "" { continue }
+    mut clean_dom = dom
+    if clean_dom.starts_with(".") { clean_dom = clean_dom.slice(1) }
+    if host == clean_dom or host.ends_with("." + clean_dom) {
+      imut cn = str(get(ck, "name", "")).trim()
+      imut cv = str(get(ck, "value", ""))
+      if cn != "" { pairs.push("{cn}={cv}") }
+    }
+  }
+  if len(pairs) > 0 {
+    // Only inject if user didn't explicitly set Cookie header
+    mut has_cookie = false
+    for h in hdrs {
+      if str(get(h, "key", "")).lower() == "cookie" { has_cookie = true }
+    }
+    if not has_cookie {
+      hdrs.push({key: "Cookie", value: pairs.join("; "), enabled: true})
+    }
+  }
+}
+
+fn store_response_cookies(&ws, url: str, set_cookies: List) {
+  if type(set_cookies) != "List" or len(set_cookies) == 0 { return }
+  imut def_host = extract_host_from_url(url)
+  mut jar = get(ws, "cookies", [])
+  if type(jar) != "List" { jar = [] }
+
+  for raw in set_cookies {
+    imut parts = str(raw).split(";")
+    if len(parts) == 0 { continue }
+    imut nv = parts[0].trim()
+    imut eq = nv.index_of("=")
+    if eq <= 0 { continue }
+    imut cname = nv.slice(0, eq).trim()
+    imut cval = nv.slice(eq + 1).trim()
+    mut cdom = def_host
+    mut cpath = "/"
+    mut http_only = false
+    mut secure = false
+    mut i = 1
+    while i < len(parts) {
+      imut attr = parts[i].trim()
+      imut al = attr.lower()
+      if al == "httponly" { http_only = true }
+      else if al == "secure" { secure = true }
+      else if al.starts_with("domain=") { cdom = attr.slice(7).trim().lower() }
+      else if al.starts_with("path=") { cpath = attr.slice(5).trim() }
+      i += 1
+    }
+    mut updated = false
+    mut j = 0
+    while j < len(jar) {
+      imut ex = jar[j]
+      if str(get(ex, "domain", "")).lower() == cdom and str(get(ex, "name", "")) == cname {
+        jar[j] = {domain: cdom, path: cpath, name: cname, value: cval, httpOnly: http_only, secure: secure, enabled: true}
+        updated = true
+        break
+      }
+      j += 1
+    }
+    if not updated {
+      jar.push({domain: cdom, path: cpath, name: cname, value: cval, httpOnly: http_only, secure: secure, enabled: true})
+    }
+  }
+  ws["cookies"] = jar
+}
+
+fn prepare_and_run_pre_scripts(&ws, prefs: Object, req: Object, col: Object, iter_idx: Number, iter_count: Number, data_vars: Object): Object {
+  mut env_map = {}
+  imut env_id = str(get(ws, "activeEnvironmentId", ""))
+  for env in get(ws, "environments", []) {
+    if str(get(env, "id", "")) == env_id {
+      env_map = list_vars_to_map(get(env, "values", []))
+    }
+  }
+  mut col_map = list_vars_to_map(get(col, "variables", []))
+  mut glb_map = list_vars_to_map(get(ws, "globals", []))
+  mut vlt_map = list_vars_to_map(get(ws, "vault", []))
+  mut loc_map = {}
+  if type(data_vars) == "Object" {
+    for dk, dv in data_vars { loc_map[dk] = str(dv) }
+  }
+
+  mut logs = []
+  mut script_errors = str[]
+
+  // Combine collection pre-request script + request pre-request script
+  imut col_pre = str(get(col, "preRequestScript", "")).trim()
+  imut req_pre = str(get(req, "preRequestScript", "")).trim()
+  mut full_pre = ""
+  if col_pre != "" and req_pre != "" { full_pre = col_pre + "\n;\n" + req_pre }
+  else if col_pre != "" { full_pre = col_pre }
+  else { full_pre = req_pre }
+
+  mut base_hdrs = []
+  for h in get(req, "headers", []) {
+    if type(h) == "Object" and get(h, "enabled", true) != false and str(get(h, "key", "")).trim() != "" {
+      base_hdrs.push({key: str(get(h, "key", "")).trim(), value: str(get(h, "value", "")), enabled: true})
+    }
+  }
+
+  imut body_cfg = get(req, "body", {mode: "none"})
+  mut raw_body_str = str(get(body_cfg, "raw", ""))
+  imut proto = str(get(req, "protocol", "http")).lower()
+  if proto == "graphql" or str(get(body_cfg, "mode", "none")) == "graphql" {
+    imut gql = get(body_cfg, "graphql", {})
+    imut q_str = str(get(gql, "query", raw_body_str))
+    imut v_raw = str(get(gql, "variables", "\{\}")).trim()
+    imut v_obj = lpost_os.json_parse(v_raw == "" and "\{\}" or v_raw, {})
+    raw_body_str = lpost_os.json_stringify({query: q_str, variables: v_obj})
+  } else if proto == "grpc" {
+    imut grpc_cfg = get(req, "grpc", {})
+    raw_body_str = str(get(grpc_cfg, "message", raw_body_str == "" and "\{\}" or raw_body_str))
+  }
+
+  mut req_url_mut = str(get(req, "url", ""))
+  mut req_meth_mut = str(get(req, "method", proto == "graphql" or proto == "grpc" and "POST" or "GET")).upper()
+  if proto == "graphql" or proto == "grpc" { req_meth_mut = "POST" }
+
+  if full_pre != "" {
+    imut pre_ctx = {
+      phase: "prerequest",
+      info: {
+        eventName: "prerequest",
+        iteration: iter_idx,
+        iterationCount: iter_count,
+        requestName: str(get(req, "name", "Untitled Request")),
+        requestId: str(get(req, "id", ""))
+      },
+      environment: env_map,
+      collectionVariables: col_map,
+      globals: glb_map,
+      vault: vlt_map,
+      variables: loc_map,
+      request: {
+        url: req_url_mut,
+        method: req_meth_mut,
+        headers: base_hdrs,
+        body: raw_body_str
+      }
+    }
+    imut pre_out = lpost_os.pm_run_script(full_pre, pre_ctx)
+    env_map = get(pre_out, "environment", env_map)
+    col_map = get(pre_out, "collectionVariables", col_map)
+    glb_map = get(pre_out, "globals", glb_map)
+    loc_map = get(pre_out, "variables", loc_map)
+    for lg in get(pre_out, "logs", []) { logs.push(lg) }
+    if not get(pre_out, "ok", true) and str(get(pre_out, "error", "")) != "" {
+      script_errors.push("Pre-request script error: " + str(pre_out.error))
+    }
+    imut mut_r = get(pre_out, "request", {})
+    if type(mut_r) == "Object" {
+      if str(get(mut_r, "url", "")) != "" { req_url_mut = str(mut_r.url) }
+      if str(get(mut_r, "method", "")) != "" { req_meth_mut = str(mut_r.method).upper() }
+      if type(get(mut_r, "headers", false)) == "List" { base_hdrs = mut_r.headers }
+      if type(get(mut_r, "body", false)) == "str" { raw_body_str = str(mut_r.body) }
+    }
+  }
+
+  // Persist variable mutations back to workspace state
+  sync_scope_maps_to_ws(&ws, get(col, "id", ""), env_map, col_map, glb_map)
+
+  imut merged_vars = build_merged_vars(&ws, col, loc_map)
+  mut final_url = build_effective_url(req_url_mut, get(req, "params", []), get(req, "pathVars", []), merged_vars)
+  if proto == "grpc" {
+    imut grpc_cfg = get(req, "grpc", {})
+    imut svc = interpolate_vars(str(get(grpc_cfg, "service", "")).trim(), merged_vars)
+    imut rpc_m = interpolate_vars(str(get(grpc_cfg, "method", "")).trim(), merged_vars)
+    if svc != "" and rpc_m != "" and not final_url.ends_with("/{svc}/{rpc_m}") {
+      if final_url.ends_with("/") { final_url = final_url.slice(0, len(final_url) - 1) }
+      final_url += "/{svc}/{rpc_m}"
+    }
+  }
+
+  mut final_hdrs = []
+  for h in base_hdrs {
+    if get(h, "enabled", true) == false { continue }
+    imut hk = interpolate_vars(str(get(h, "key", "")).trim(), merged_vars)
+    imut hv = interpolate_vars(str(get(h, "value", "")), merged_vars)
+    if hk != "" { final_hdrs.push({key: hk, value: hv, enabled: true}) }
+  }
+  if proto == "grpc" {
+    for md in get(get(req, "grpc", {}), "metadata", []) {
+      if type(md) == "Object" and get(md, "enabled", true) != false and str(get(md, "key", "")).trim() != "" {
+        final_hdrs.push({
+          key: interpolate_vars(str(md.key).trim(), merged_vars),
+          value: interpolate_vars(str(get(md, "value", "")), merged_vars),
+          enabled: true
+        })
+      }
+    }
+  }
+
+  mut spec_extra = {}
+  apply_auth_config(get(req, "auth", {type: "inherit"}), get(col, "auth", {type: "noauth"}), req_meth_mut, &final_url, &final_hdrs, &spec_extra, merged_vars)
+
+  // Body assembly & automatic Content-Type
+  mut bmode = str(get(body_cfg, "mode", "none")).lower()
+  if proto == "graphql" { bmode = "graphql" }
+  else if proto == "grpc" { bmode = "raw" }
+
+  mut final_body = ""
+  mut form_parts = []
+  mut bin_file = ""
+
+  if bmode == "graphql" {
+    final_body = interpolate_vars(raw_body_str, merged_vars)
+    upsert_header_list(&final_hdrs, "Content-Type", "application/json")
+  } else if proto == "grpc" {
+    final_body = interpolate_vars(raw_body_str, merged_vars)
+    upsert_header_list(&final_hdrs, "Content-Type", "application/json")
+    upsert_header_list(&final_hdrs, "Connect-Protocol-Version", "1")
+    upsert_header_list(&final_hdrs, "X-Grpc-Protocol", "connect-json")
+  } else if bmode == "raw" {
+    final_body = interpolate_vars(raw_body_str, merged_vars)
+    imut rlang = str(get(body_cfg, "rawLang", "json")).lower()
+    mut has_ct = false
+    for h in final_hdrs {
+      if str(h.key).lower() == "content-type" { has_ct = true }
+    }
+    if not has_ct {
+      if rlang == "json" { final_hdrs.push({key: "Content-Type", value: "application/json", enabled: true}) }
+      else if rlang == "xml" { final_hdrs.push({key: "Content-Type", value: "application/xml", enabled: true}) }
+      else if rlang == "html" { final_hdrs.push({key: "Content-Type", value: "text/html", enabled: true}) }
+      else if rlang == "javascript" { final_hdrs.push({key: "Content-Type", value: "application/javascript", enabled: true}) }
+      else { final_hdrs.push({key: "Content-Type", value: "text/plain", enabled: true}) }
+    }
+  } else if bmode == "urlencoded" {
+    mut uparts = str[]
+    for p in get(body_cfg, "urlencoded", []) {
+      if type(p) != "Object" or get(p, "enabled", true) == false { continue }
+      imut pk = interpolate_vars(str(get(p, "key", "")).trim(), merged_vars)
+      if pk == "" { continue }
+      imut pv = interpolate_vars(str(get(p, "value", "")), merged_vars)
+      uparts.push(url_encode_comp(pk) + "=" + url_encode_comp(pv))
+    }
+    final_body = uparts.join("&")
+    upsert_header_list(&final_hdrs, "Content-Type", "application/x-www-form-urlencoded")
+  } else if bmode == "formdata" {
+    for p in get(body_cfg, "formdata", []) {
+      if type(p) != "Object" or get(p, "enabled", true) == false { continue }
+      imut pk = interpolate_vars(str(get(p, "key", "")).trim(), merged_vars)
+      if pk == "" { continue }
+      imut ptype = str(get(p, "type", "text")).lower()
+      form_parts.push({
+        key: pk,
+        type: ptype,
+        value: interpolate_vars(str(get(p, "value", "")), merged_vars),
+        filePath: interpolate_vars(str(get(p, "filePath", "")), merged_vars),
+        contentType: str(get(p, "contentType", "")),
+        enabled: true
+      })
+    }
+  } else if bmode == "binary" {
+    bin_file = interpolate_vars(str(get(body_cfg, "binaryFile", "")), merged_vars)
+  }
+
+  if get(prefs, "sendNoCache", true) {
+    mut has_cc = false
+    for h in final_hdrs {
+      if str(h.key).lower() == "cache-control" { has_cc = true }
+    }
+    if not has_cc { final_hdrs.push({key: "Cache-Control", value: "no-cache", enabled: true}) }
+  }
+
+  imut req_settings = get(req, "settings", {})
+  if get(req_settings, "useCookieJar", true) != false {
+    inject_jar_cookies(get(ws, "cookies", []), final_url, &final_hdrs)
+  }
+
+  mut proxy_url = ""
+  if get(prefs, "proxyEnabled", false) {
+    proxy_url = str(get(prefs, "proxyUrl", "")).trim()
+  }
+
+  mut spec = {
+    url: final_url,
+    method: req_meth_mut,
+    headers: final_hdrs,
+    bodyMode: bmode,
+    body: final_body,
+    formParts: form_parts,
+    binaryFile: bin_file,
+    verifySsl: get(req_settings, "verifySsl", get(prefs, "verifySsl", true)) != false,
+    followRedirects: get(req_settings, "followRedirects", get(prefs, "followRedirects", true)) != false,
+    maxRedirects: Number(get(req_settings, "maxRedirects", get(prefs, "maxRedirects", 10)), 10),
+    timeoutMs: Number(get(req_settings, "timeoutMs", get(prefs, "timeoutMs", 30000)), 30000),
+    httpVersion: str(get(req_settings, "httpVersion", "auto")),
+    proxy: proxy_url
+  }
+  for ek, ev in spec_extra { spec[ek] = ev }
+
+  return {
+    spec: spec,
+    localVars: loc_map,
+    preLogs: logs,
+    scriptErrors: script_errors
+  }
+}
+
+fn sync_scope_maps_to_ws(&ws, col_id: str, env_map: Object, col_map: Object, glb_map: Object) {
+  ws["globals"] = apply_map_updates_to_list(get(ws, "globals", []), glb_map)
+  imut env_id = str(get(ws, "activeEnvironmentId", ""))
+  if env_id != "" and env_id != "none" {
+    mut envs = get(ws, "environments", [])
+    mut i = 0
+    while i < len(envs) {
+      if str(get(envs[i], "id", "")) == env_id {
+        mut ecopy = envs[i]
+        ecopy["values"] = apply_map_updates_to_list(get(ecopy, "values", []), env_map)
+        envs[i] = ecopy
+      }
+      i += 1
+    }
+    ws["environments"] = envs
+  }
+  if col_id != "" {
+    mut cols = get(ws, "collections", [])
+    mut i = 0
+    while i < len(cols) {
+      if str(get(cols[i], "id", "")) == col_id {
+        mut ccopy = cols[i]
+        ccopy["variables"] = apply_map_updates_to_list(get(ccopy, "variables", []), col_map)
+        cols[i] = ccopy
+      }
+      i += 1
+    }
+    ws["collections"] = cols
+  }
+}
+
+fn finalize_http_response(&ws, req: Object, col: Object, prep: Object, raw_resp: Object, iter_idx: Number, iter_count: Number): Object {
+  mut resp = raw_resp
+  store_response_cookies(&ws, str(get(prep.spec, "url", "")), get(resp, "setCookies", []))
+
+  mut env_map = {}
+  imut env_id = str(get(ws, "activeEnvironmentId", ""))
+  for env in get(ws, "environments", []) {
+    if str(get(env, "id", "")) == env_id {
+      env_map = list_vars_to_map(get(env, "values", []))
+    }
+  }
+  mut col_map = list_vars_to_map(get(col, "variables", []))
+  mut glb_map = list_vars_to_map(get(ws, "globals", []))
+  imut vlt_map = list_vars_to_map(get(ws, "vault", []))
+  mut loc_map = get(prep, "localVars", {})
+
+  imut col_test = str(get(col, "testScript", "")).trim()
+  imut req_test = str(get(req, "testScript", "")).trim()
+  mut full_test = ""
+  if col_test != "" and req_test != "" { full_test = col_test + "\n;\n" + req_test }
+  else if col_test != "" { full_test = col_test }
+  else { full_test = req_test }
+
+  mut all_logs = []
+  for lg in get(prep, "preLogs", []) { all_logs.push(lg) }
+  mut tests = []
+  mut visualizer = {}
+  mut has_vis = false
+  mut next_request = ""
+  mut script_errs = []
+  for se in get(prep, "scriptErrors", []) { script_errs.push(se) }
+
+  if full_test != "" and not get(resp, "cancelled", false) {
+    imut post_ctx = {
+      phase: "test",
+      info: {
+        eventName: "test",
+        iteration: iter_idx,
+        iterationCount: iter_count,
+        requestName: str(get(req, "name", "Untitled Request")),
+        requestId: str(get(req, "id", ""))
+      },
+      environment: env_map,
+      collectionVariables: col_map,
+      globals: glb_map,
+      vault: vlt_map,
+      variables: loc_map,
+      request: {
+        url: str(prep.spec.url),
+        method: str(prep.spec.method),
+        headers: prep.spec.headers,
+        body: str(prep.spec.body)
+      },
+      response: resp
+    }
+    imut post_out = lpost_os.pm_run_script(full_test, post_ctx)
+    env_map = get(post_out, "environment", env_map)
+    col_map = get(post_out, "collectionVariables", col_map)
+    glb_map = get(post_out, "globals", glb_map)
+    for lg in get(post_out, "logs", []) { all_logs.push(lg) }
+    tests = get(post_out, "tests", [])
+    imut raw_vis = get(post_out, "visualizer", false)
+    if type(raw_vis) == "Object" {
+      visualizer = raw_vis
+      has_vis = true
+    }
+    next_request = str(get(post_out, "nextRequest", ""))
+    if not get(post_out, "ok", true) and str(get(post_out, "error", "")) != "" {
+      script_errs.push("Post-response script error: " + str(post_out.error))
+    }
+    sync_scope_maps_to_ws(&ws, str(get(col, "id", "")), env_map, col_map, glb_map)
+  }
+
+  resp["tests"] = tests
+  resp["logs"] = all_logs
+  if has_vis { resp["visualizer"] = visualizer }
+  else { resp["visualizer"] = false }
+  resp["nextRequest"] = next_request
+  resp["scriptErrors"] = script_errs
+  resp["sentRequest"] = {
+    url: str(prep.spec.url),
+    method: str(prep.spec.method),
+    headers: prep.spec.headers,
+    body: str(prep.spec.body),
+    bodyMode: str(prep.spec.bodyMode)
+  }
+
+  // Record in history (cap at 100 entries)
+  mut hist = get(ws, "history", [])
+  if type(hist) != "List" { hist = [] }
+  imut entry = {
+    id: "hist_" + str(int(now() * 1000)),
+    timestamp: int(time()),
+    method: str(prep.spec.method),
+    protocol: str(get(req, "protocol", "http")),
+    url: str(prep.spec.url),
+    rawUrl: str(get(req, "url", "")),
+    status: Number(get(resp, "status", 0), 0),
+    statusText: str(get(resp, "statusText", "")),
+    durationMs: Number(get(get(resp, "timings", {}), "totalMs", 0), 0),
+    requestSnapshot: req
+  }
+  mut new_hist = [entry]
+  mut hi = 0
+  while hi < len(hist) and hi < 99 {
+    new_hist.push(hist[hi])
+    hi += 1
+  }
+  ws["history"] = new_hist
+
+  return resp
+}
+
+fn execute_request_sync(&ws, prefs: Object, req: Object, col_id: str = "", iter_idx: Number = 0, iter_count: Number = 1, data_vars: Object = {}): Object {
+  imut col = find_collection_for_req(get(ws, "collections", []), col_id, str(get(req, "id", "")))
+  imut prep = prepare_and_run_pre_scripts(&ws, prefs, req, col, iter_idx, iter_count, data_vars)
+  imut raw_resp = lpost_os.http_request(prep.spec)
+  return finalize_http_response(&ws, req, col, prep, raw_resp, iter_idx, iter_count)
+}
+
+fn oauth2_fetch_token(&ws, prefs: Object, cfg: Object): Object {
+  imut col = {}
+  imut vars = build_merged_vars(&ws, col, {})
+  imut token_url = interpolate_vars(str(get(cfg, "accessTokenUrl", "")).trim(), vars)
+  if token_url == "" { return {ok: false, error: "Access Token URL is required"} }
+  imut grant = str(get(cfg, "grantType", "client_credentials")).lower()
+  imut cid = interpolate_vars(str(get(cfg, "clientId", "")), vars)
+  imut csec = interpolate_vars(str(get(cfg, "clientSecret", "")), vars)
+  imut scope = interpolate_vars(str(get(cfg, "scope", "")), vars)
+
+  mut pairs = ["grant_type=" + url_encode_comp(grant)]
+  if scope != "" { pairs.push("scope=" + url_encode_comp(scope)) }
+  if grant == "password" {
+    pairs.push("username=" + url_encode_comp(interpolate_vars(str(get(cfg, "username", "")), vars)))
+    pairs.push("password=" + url_encode_comp(interpolate_vars(str(get(cfg, "password", "")), vars)))
+  } else if grant == "refresh_token" {
+    pairs.push("refresh_token=" + url_encode_comp(interpolate_vars(str(get(cfg, "refreshToken", "")), vars)))
+  }
+
+  mut hdrs = [{key: "Content-Type", value: "application/x-www-form-urlencoded", enabled: true},
+              {key: "Accept", value: "application/json", enabled: true}]
+  if str(get(cfg, "clientAuth", "header")).lower() == "body" {
+    if cid != "" { pairs.push("client_id=" + url_encode_comp(cid)) }
+    if csec != "" { pairs.push("client_secret=" + url_encode_comp(csec)) }
+  } else if cid != "" {
+    imut b64 = lpost_os.base64_encode("{cid}:{csec}")
+    hdrs.push({key: "Authorization", value: "Basic {b64}", enabled: true})
+  }
+
+  imut resp = lpost_os.http_request({
+    url: token_url,
+    method: "POST",
+    headers: hdrs,
+    bodyMode: "urlencoded",
+    body: pairs.join("&"),
+    verifySsl: get(prefs, "verifySsl", true) != false,
+    timeoutMs: 15000
+  })
+  if not get(resp, "ok", false) { return {ok: false, error: str(get(resp, "error", "Token request failed"))} }
+  imut parsed = lpost_os.json_parse(str(get(resp, "body", "")), {})
+  imut tok = str(get(parsed, "access_token", get(parsed, "token", "")))
+  if tok == "" {
+    return {ok: false, error: "No access_token in response (" + str(get(resp, "status", 0)) + ")", raw: str(get(resp, "body", ""))}
+  }
+  return {
+    ok: true,
+    accessToken: tok,
+    tokenType: str(get(parsed, "token_type", "Bearer")),
+    expiresIn: Number(get(parsed, "expires_in", 0), 0),
+    refreshToken: str(get(parsed, "refresh_token", "")),
+    raw: parsed
+  }
+}
+
+fn graphql_introspect(&ws, prefs: Object, req: Object): Object {
+  imut intro_q = "query IntrospectionQuery \{ __schema \{ queryType \{ name \} mutationType \{ name \} subscriptionType \{ name \} types \{ kind name description fields(includeDeprecated: true) \{ name description args \{ name type \{ kind name ofType \{ kind name ofType \{ kind name \} \} \} \} type \{ kind name ofType \{ kind name ofType \{ kind name \} \} \} \} \} \} \}"
+  mut copy = {}
+  for k, v in req { copy[k] = v }
+  copy["protocol"] = "graphql"
+  copy["method"] = "POST"
+  copy["body"] = {mode: "graphql", graphql: {query: intro_q, variables: "\{\}"}}
+  copy["preRequestScript"] = ""
+  copy["testScript"] = ""
+  imut resp = execute_request_sync(&ws, prefs, copy)
+  if not get(resp, "ok", false) or Number(get(resp, "status", 0), 0) >= 400 {
+    return {ok: false, error: str(get(resp, "error", "Introspection failed (" + str(get(resp, "status", 0)) + ")"))}
+  }
+  imut parsed = lpost_os.json_parse(str(get(resp, "body", "")), {})
+  imut schema = get(get(parsed, "data", {}), "__schema", false)
+  if type(schema) != "Object" {
+    return {ok: false, error: "Endpoint did not return GraphQL __schema", raw: parsed}
+  }
+  return {ok: true, schema: schema}
+}
+
+fn parse_proto_definition(proto_src: str): Object {
+  mut pkg = ""
+  mut services = []
+  mut messages = {}
+  mut cur_svc = {}
+  mut in_svc = false
+  mut cur_msg_name = ""
+  mut cur_msg_fields = []
+  mut in_msg = false
+
+  for raw_ln in proto_src.split("\n") {
+    mut ln = raw_ln.trim()
+    imut cidx = ln.index_of("//")
+    if cidx >= 0 { ln = ln.slice(0, cidx).trim() }
+    if ln == "" { continue }
+
+    if ln.starts_with("package ") {
+      pkg = ln.slice(8).replace(";", "").trim()
+    } else if ln.starts_with("service ") {
+      imut rest = ln.slice(8).replace("\{", "").trim()
+      cur_svc = {name: rest, fullName: pkg != "" and "{pkg}.{rest}" or rest, methods: []}
+      in_svc = true
+    } else if in_svc and ln.starts_with("rpc ") {
+      // rpc GetUser (GetUserRequest) returns (UserResponse);
+      imut r = ln.slice(4)
+      imut p1 = r.index_of("(")
+      imut p2 = r.index_of(")")
+      imut ret_idx = r.index_of("returns")
+      if p1 > 0 and p2 > p1 and ret_idx > p2 {
+        imut mname = r.slice(0, p1).trim()
+        imut in_raw = r.slice(p1 + 1, p2).trim()
+        imut r2 = r.slice(ret_idx + 7)
+        imut p3 = r2.index_of("(")
+        imut p4 = r2.index_of(")")
+        mut out_raw = ""
+        if p3 >= 0 and p4 > p3 { out_raw = r2.slice(p3 + 1, p4).trim() }
+        imut cli_stream = in_raw.starts_with("stream ")
+        imut srv_stream = out_raw.starts_with("stream ")
+        imut in_t = cli_stream and in_raw.slice(7).trim() or in_raw
+        imut out_t = srv_stream and out_raw.slice(7).trim() or out_raw
+        mut mkind = "unary"
+        if cli_stream and srv_stream { mkind = "bidi_streaming" }
+        else if srv_stream { mkind = "server_streaming" }
+        else if cli_stream { mkind = "client_streaming" }
+        cur_svc.methods.push({name: mname, inputType: in_t, outputType: out_t, streaming: mkind})
+      }
+      if ln.ends_with("\}") and not ln.contains("\{") {
+        services.push(cur_svc)
+        in_svc = false
+      }
+    } else if in_svc and ln.starts_with("\}") {
+      services.push(cur_svc)
+      in_svc = false
+    } else if ln.starts_with("message ") {
+      cur_msg_name = ln.slice(8).replace("\{", "").trim()
+      cur_msg_fields = []
+      in_msg = true
+    } else if in_msg and ln.starts_with("\}") {
+      messages[cur_msg_name] = cur_msg_fields
+      in_msg = false
+    } else if in_msg {
+      // repeated string tags = 3; or string id = 1;
+      mut clean = ln.replace(";", "").trim()
+      imut eq = clean.index_of("=")
+      if eq > 0 { clean = clean.slice(0, eq).trim() }
+      mut repeated = false
+      if clean.starts_with("repeated ") {
+        repeated = true
+        clean = clean.slice(9).trim()
+      } else if clean.starts_with("optional ") {
+        clean = clean.slice(9).trim()
+      }
+      imut toks = clean.split(" ")
+      if len(toks) >= 2 {
+        cur_msg_fields.push({type: toks[0].trim(), name: toks[len(toks) - 1].trim(), repeated: repeated})
+      }
+    }
+  }
+  return {ok: true, package: pkg, services: services, messages: messages}
+}

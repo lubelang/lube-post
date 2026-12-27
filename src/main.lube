@@ -1,0 +1,214 @@
+// main.lube - Lube Post (lpost) Entry Point, Headless CLI Runner & Live Hot-Reload Workbench Loop
+import fs
+import net
+import sys
+import lpost_os
+
+import "state"
+import "menus"
+import "http_engine"
+import "importers"
+import "codegen"
+import "mock_server"
+import "runner"
+import "cli"
+import "server"
+
+fn detect_app_dir(): str {
+  imut env_dir = sys.env("LPOST_HOME_APP", "")
+  if env_dir != "" and fs.exists("{env_dir}/ui/app.js") { return env_dir }
+  imut bundle_dir = sys.env("LPOST_BUNDLE_APP", "")
+  if bundle_dir != "" and fs.exists("{bundle_dir}/ui/app.js") { return bundle_dir }
+  imut cwd = sys.cwd()
+  if fs.exists("{cwd}/ui/app.js") { return cwd }
+  if fs.exists("/Applications/Lube Post.app/Contents/Resources/app/ui/app.js") {
+    return "/Applications/Lube Post.app/Contents/Resources/app"
+  }
+  if fs.exists("/Volumes/1tb_External/dev/lube-post/ui/app.js") {
+    return "/Volumes/1tb_External/dev/lube-post"
+  }
+  return cwd
+}
+
+fn detect_next_snap_seq(app_dir: str): Number {
+  imut tdir = "{app_dir}/timelapse"
+  if not fs.exists(tdir) { return 0 }
+  mut max_seq = 0
+  try {
+    for name in fs.list_dir(tdir) {
+      if name.starts_with("frame_") and len(name) >= 9 {
+        imut n = Number(name.slice(6, 9), 0)
+        if n > max_seq { max_seq = n }
+      }
+    }
+  } catch _ {}
+  return max_seq
+}
+
+fn handle_native_events(&app, evs: List) {
+  for ev in evs {
+    if ev.kind == "window_close" {
+      if lpost_os.window_count() == 0 and not app.web_only {
+        app.running = false
+      }
+    } else if ev.kind == "open_path" {
+      imut p = str(ev.data)
+      if p != "" and fs.exists(p) and not fs.is_dir(p) {
+        try {
+          imut imp = auto_import_payload(read_file(p))
+          if get(imp, "ok", false) {
+            if imp.kind == "collection" { app.ws.collections.push(imp.collection) }
+            else if imp.kind == "environment" {
+              app.ws.environments.push(imp.environment)
+              app.ws["activeEnvironmentId"] = str(imp.environment.id)
+            }
+            persist_workspace_state(&app.ws)
+            ws_broadcast(&app, build_init_payload(&app))
+          }
+        } catch _ {}
+      }
+    } else if ev.kind == "menu" {
+      if ev.data == "app.quit" {
+        app.running = false
+      } else if ev.data == "window.close" {
+        lpost_os.window_action(0, "close")
+        if lpost_os.window_count() == 0 and not app.web_only {
+          app.running = false
+        }
+      } else if ev.data == "window.minimize" {
+        lpost_os.window_action(0, "minimize")
+      } else if ev.data == "window.zoom" {
+        lpost_os.window_action(0, "zoom")
+      } else if ev.data == "window.fullscreen" {
+        lpost_os.window_action(0, "fullscreen")
+      } else if ev.data == "window.front" {
+        lpost_os.window_action(0, "front")
+      } else if ev.data == "view.reload" {
+        lpost_os.window_action(0, "reload")
+      } else {
+        ws_broadcast(&app, {type: "command", command: ev.data})
+      }
+    } else if ev.kind == "ipc" {
+      try {
+        imut msg = lpost_os.json_parse(ev.data, {})
+        if get(msg, "command", "") == "app.quit" {
+          app.running = false
+        }
+      } catch _ {}
+    }
+  }
+}
+
+imut BOOT_T0 = now()
+imut CLI_OPTS = parse_cli_args(args)
+
+if CLI_OPTS.mode == "version" {
+  print_cli_version()
+  exit(0)
+}
+if CLI_OPTS.mode == "help" {
+  print_cli_help()
+  exit(0)
+}
+if CLI_OPTS.mode == "status" {
+  print_cli_status()
+  exit(0)
+}
+if CLI_OPTS.mode == "run" {
+  imut code = execute_cli_runner(CLI_OPTS)
+  exit(code)
+}
+
+imut APP_DIR = detect_app_dir()
+mut ws_state = load_workspace_state()
+imut prefs = load_preferences()
+
+// Import any collection/environment files passed on CLI at launch
+for p in CLI_OPTS.paths {
+  if fs.exists(p) and not fs.is_dir(p) {
+    try {
+      imut imp = auto_import_payload(read_file(p))
+      if get(imp, "ok", false) {
+        if imp.kind == "collection" { ws_state.collections.push(imp.collection) }
+        else if imp.kind == "environment" {
+          ws_state.environments.push(imp.environment)
+          ws_state["activeEnvironmentId"] = str(imp.environment.id)
+        }
+        persist_workspace_state(&ws_state)
+      }
+    } catch _ {}
+  }
+}
+
+imut server_sock = net.tcp_listen(CLI_OPTS.port, "127.0.0.1")
+imut bound_port = server_sock.port()
+write_server_lock(bound_port)
+
+mut init_ui_mtimes = {}
+if CLI_OPTS.dev {
+  init_ui_mtimes = scan_ui_mtimes("{APP_DIR}/ui")
+}
+
+mut APP = {
+  running: true,
+  boot_t0: BOOT_T0,
+  dev: CLI_OPTS.dev,
+  web_only: CLI_OPTS.web_only,
+  app_dir: APP_DIR,
+  port: bound_port,
+  server_sock: server_sock,
+  clients: [],
+  prefs: prefs,
+  ws: ws_state,
+  live_mocks: [],
+  inflight_http: {},
+  next_http_id: 1,
+  win_id: 0,
+  hot_count: 0,
+  snap_seq: detect_next_snap_seq(APP_DIR),
+  last_hot_check: now(),
+  ui_mtimes: init_ui_mtimes
+}
+
+print("Lube Post (lpost) v{LPOST_VERSION} listening on http://127.0.0.1:{bound_port}")
+
+if not APP.web_only {
+  imut init_url = "http://127.0.0.1:{bound_port}/"
+  APP.win_id = lpost_os.window_open(init_url, "Lube Post", 1440, 810)
+  if str(get(APP.prefs, "theme", "dark")) == "light" {
+    lpost_os.window_set_appearance(APP.win_id, false, 0.976, 0.976, 0.980)
+  } else {
+    lpost_os.window_set_appearance(APP.win_id, true, 0.110, 0.110, 0.110)
+  }
+  lpost_os.menu_set(build_native_menus())
+}
+
+while APP.running {
+  try {
+    step_server(&APP)
+  } catch loop_err {
+    print("lpost step error:", loop_err)
+  }
+
+  if APP.dev {
+    try {
+      poll_hot_reload(&APP)
+    } catch hr_err {
+      print("lpost hot_reload error:", hr_err)
+    }
+  }
+
+  try {
+    if APP.win_id > 0 {
+      mut pump_ms = 6
+      if (now() - BOOT_T0) < 2.0 or len(APP.clients) == 0 { pump_ms = 2 }
+      imut nevs = lpost_os.window_pump(pump_ms)
+      if len(nevs) > 0 { handle_native_events(&APP, nevs) }
+    } else {
+      net.poll([APP.server_sock], 0.005)
+    }
+  } catch pump_err {
+    print("lpost pump error:", pump_err)
+    sleep(0.01)
+  }
+}

@@ -1,0 +1,265 @@
+// mock_server.lube - Built-in Live Local HTTP Mock Server Serving Collection Saved Examples
+import net
+import lpost_os
+
+fn flatten_collection_requests(items: List, &out) {
+  if type(items) != "List" { return }
+  for it in items {
+    if str(get(it, "kind", "")) == "folder" {
+      flatten_collection_requests(get(it, "items", []), &out)
+    } else {
+      out.push(it)
+    }
+  }
+}
+
+fn extract_path_only(raw_url: str): str {
+  mut u = raw_url.trim()
+  // Strip {{baseUrl}} or scheme://host
+  if u.starts_with("\{\{") {
+    imut close_i = u.index_of("\}\}")
+    if close_i >= 0 { u = u.slice(close_i + 2) }
+  } else if u.contains("://") {
+    imut p = u.index_of("://")
+    imut after = u.slice(p + 3)
+    imut sl = after.index_of("/")
+    if sl >= 0 { u = after.slice(sl) }
+    else { u = "/" }
+  }
+  imut qi = u.index_of("?")
+  if qi >= 0 { u = u.slice(0, qi) }
+  if not u.starts_with("/") { u = "/" + u }
+  return u
+}
+
+fn route_matches_pattern(req_path: str, pat_path: str): Bool {
+  if req_path == pat_path { return true }
+  imut a = req_path.split("/")
+  imut b = pat_path.split("/")
+  if len(a) != len(b) { return false }
+  mut i = 0
+  while i < len(a) {
+    imut ps = b[i]
+    if ps.starts_with(":") or (ps.starts_with("\{\{") and ps.ends_with("\}\}")) {
+      i += 1
+      continue
+    }
+    if a[i] != ps { return false }
+    i += 1
+  }
+  return true
+}
+
+fn start_local_mock(&app, name: str, col_id: str, req_port: Number = 0): Object {
+  mut col_found = false
+  mut col_name = ""
+  for col in get(app.ws, "collections", []) {
+    if str(get(col, "id", "")) == col_id {
+      col_found = true
+      col_name = str(get(col, "name", "Collection"))
+    }
+  }
+  if not col_found { return {ok: false, error: "Collection not found"} }
+
+  try {
+    imut sock = net.tcp_listen(req_port, "127.0.0.1")
+    imut port = sock.port()
+    imut mid = "mock_" + str(port)
+    imut entry = {
+      id: mid,
+      name: name != "" and name or (col_name + " Mock"),
+      collectionId: col_id,
+      collectionName: col_name,
+      port: port,
+      url: "http://127.0.0.1:{port}",
+      running: true,
+      sock: sock,
+      hits: 0,
+      logs: []
+    }
+    app.live_mocks.push(entry)
+    return {
+      ok: true,
+      mock: {
+        id: mid,
+        name: entry.name,
+        collectionId: col_id,
+        collectionName: col_name,
+        port: port,
+        url: entry.url,
+        running: true,
+        hits: 0,
+        logs: []
+      }
+    }
+  } catch err {
+    return {ok: false, error: "Could not bind mock port: " + str(err)}
+  }
+}
+
+fn stop_local_mock(&app, mock_id: str): Object {
+  mut kept = []
+  mut stopped = false
+  for m in app.live_mocks {
+    if str(m.id) == mock_id {
+      try { m.sock.close() } catch _ {}
+      stopped = true
+    } else {
+      kept.push(m)
+    }
+  }
+  app.live_mocks = kept
+  return {ok: stopped}
+}
+
+fn serialize_live_mocks(&app): List {
+  mut out = []
+  for m in app.live_mocks {
+    out.push({
+      id: m.id,
+      name: m.name,
+      collectionId: m.collectionId,
+      collectionName: m.collectionName,
+      port: m.port,
+      url: m.url,
+      running: m.running,
+      hits: m.hits,
+      logs: m.logs
+    })
+  }
+  return out
+}
+
+fn step_mock_servers(&app): List {
+  mut hit_events = []
+  if len(app.live_mocks) == 0 { return hit_events }
+
+  mut mi = 0
+  while mi < len(app.live_mocks) {
+    mut m = app.live_mocks[mi]
+    for cli in m.sock.accept() {
+      // Wait briefly up to 80ms for full HTTP request headers on newly accepted socket
+      mut raw_buf = Bytes()
+      mut tries = 0
+      while tries < 20 {
+        imut part = cli.receive()
+        if len(part) > 0 {
+          raw_buf = raw_buf + part
+          if raw_buf.decode().contains("\r\n\r\n") { break }
+        }
+        sleep(0.004)
+        tries += 1
+      }
+      if len(raw_buf) == 0 {
+        cli.close()
+        continue
+      }
+      imut raw = raw_buf.decode()
+      imut lines = raw.split("\r\n")
+      if len(lines) == 0 {
+        cli.close()
+        continue
+      }
+      imut req_parts = lines[0].split(" ")
+      imut meth = len(req_parts) >= 1 and req_parts[0].upper() or "GET"
+      mut full_target = len(req_parts) >= 2 and req_parts[1] or "/"
+      imut qi = full_target.index_of("?")
+      imut path_only = qi >= 0 and full_target.slice(0, qi) or full_target
+
+      mut want_code = 0
+      mut want_name = ""
+      for hln in lines {
+        imut hl = hln.lower()
+        if hl.starts_with("x-mock-response-code:") {
+          want_code = Number(hln.slice(21).trim(), 0)
+        } else if hl.starts_with("x-mock-response-name:") {
+          want_name = hln.slice(21).trim()
+        }
+      }
+
+      // Match against target collection
+      mut col_obj = {}
+      for c in get(app.ws, "collections", []) {
+        if str(get(c, "id", "")) == str(m.collectionId) { col_obj = c }
+      }
+      mut flat_reqs = []
+      flatten_collection_requests(get(col_obj, "items", []), &flat_reqs)
+
+      mut matched_ex = {}
+      mut has_matched_ex = false
+      mut matched_req_name = ""
+      for r in flat_reqs {
+        if str(get(r, "method", "GET")).upper() != meth and meth != "OPTIONS" { continue }
+        imut rpath = extract_path_only(str(get(r, "url", "/")))
+        if route_matches_pattern(path_only, rpath) {
+          matched_req_name = str(get(r, "name", ""))
+          imut exs = get(r, "examples", [])
+          if type(exs) == "List" and len(exs) > 0 {
+            matched_ex = exs[0]
+            has_matched_ex = true
+            for ex in exs {
+              if want_name != "" and str(get(ex, "name", "")) == want_name { matched_ex = ex }
+              else if want_code > 0 and Number(get(ex, "status", 200), 200) == want_code { matched_ex = ex }
+            }
+          } else {
+            matched_ex = {
+              name: "Auto Mock 200",
+              status: 200,
+              statusText: "OK",
+              headers: [{key: "Content-Type", value: "application/json"}],
+              body: lpost_os.json_stringify({mock: true, matchedRequest: matched_req_name, method: meth, path: path_only}, true)
+            }
+            has_matched_ex = true
+          }
+          break
+        }
+      }
+
+      mut st_code = 404
+      mut st_txt = "Not Found"
+      mut ctype = "application/json; charset=utf-8"
+      mut body_s = lpost_os.json_stringify({error: "No matching mock route or example found", method: meth, path: path_only, mockServer: m.name}, true)
+
+      if meth == "OPTIONS" {
+        st_code = 204
+        st_txt = "No Content"
+        body_s = ""
+      } else if has_matched_ex {
+        st_code = Number(get(matched_ex, "status", 200), 200)
+        st_txt = str(get(matched_ex, "statusText", "OK"))
+        body_s = str(get(matched_ex, "body", ""))
+        for eh in get(matched_ex, "headers", []) {
+          if str(get(eh, "key", "")).lower() == "content-type" {
+            ctype = str(get(eh, "value", ctype))
+          }
+        }
+      }
+
+      imut raw_b = Bytes(body_s)
+      imut head_out = "HTTP/1.1 {st_code} {st_txt}\r\n" +
+                      "Content-Type: {ctype}\r\n" +
+                      "Content-Length: {len(raw_b)}\r\n" +
+                      "Access-Control-Allow-Origin: *\r\n" +
+                      "Access-Control-Allow-Headers: *\r\n" +
+                      "Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\n" +
+                      "X-Powered-By: Lube-Post-Mock/0.1.0\r\n" +
+                      "Connection: close\r\n\r\n"
+      cli.send(Bytes(head_out) + raw_b)
+      cli.close()
+
+      m.hits += 1
+      imut log_item = {
+        timestamp: int(time()),
+        method: meth,
+        path: full_target,
+        status: st_code,
+        matchedRequest: matched_req_name
+      }
+      m.logs = [log_item] + m.logs.slice(0, len(m.logs) > 49 and 49 or len(m.logs))
+      hit_events.push({mockId: m.id, hit: log_item, hits: m.hits})
+    }
+    app.live_mocks[mi] = m
+    mi += 1
+  }
+  return hit_events
+}

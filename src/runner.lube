@@ -1,0 +1,196 @@
+// runner.lube - Automated Collection Runner (Iterations, Delay, CSV/JSON Data Files & setNextRequest Workflow Branching)
+import lpost_os
+import "http_engine"
+
+fn collect_runnable_requests(items: List, folder_id: str, in_target: Bool, &out) {
+  if type(items) != "List" { return }
+  for it in items {
+    if str(get(it, "kind", "")) == "folder" {
+      imut match_fld = in_target or (folder_id == "") or (str(get(it, "id", "")) == folder_id)
+      collect_runnable_requests(get(it, "items", []), folder_id, match_fld, &out)
+    } else if in_target or folder_id == "" {
+      imut proto = str(get(it, "protocol", "http")).lower()
+      if proto == "http" or proto == "graphql" or proto == "grpc" {
+        out.push(it)
+      }
+    }
+  }
+}
+
+fn parse_csv_data(csv_text: str): List {
+  imut lines = csv_text.replace("\r\n", "\n").trim().split("\n")
+  if len(lines) < 2 { return [] }
+  mut headers = str[]
+  for h in lines[0].split(",") { headers.push(h.trim()) }
+  mut rows = []
+  mut i = 1
+  while i < len(lines) {
+    imut ln = lines[i].trim()
+    if ln != "" {
+      imut cols = ln.split(",")
+      mut row = {}
+      mut c = 0
+      while c < len(headers) {
+        row[headers[c]] = c < len(cols) and cols[c].trim() or ""
+        c += 1
+      }
+      rows.push(row)
+    }
+    i += 1
+  }
+  return rows
+}
+
+fn parse_runner_data_input(raw_text: str): List {
+  imut trimmed = raw_text.trim()
+  if trimmed == "" { return [] }
+  if trimmed.starts_with("[") {
+    imut arr = lpost_os.json_parse(trimmed, [])
+    if type(arr) == "List" { return arr }
+  }
+  return parse_csv_data(trimmed)
+}
+
+fn run_collection_suite(&ws, prefs: Object, opts: Object): Object {
+  imut col_id = str(get(opts, "collectionId", ""))
+  imut folder_id = str(get(opts, "folderId", ""))
+  imut selected_ids = get(opts, "selectedIds", [])
+  imut delay_ms = Number(get(opts, "delayMs", 0), 0)
+  imut bail = get(opts, "bail", false) == true
+
+  mut col = {}
+  for c in get(ws, "collections", []) {
+    if str(get(c, "id", "")) == col_id or str(get(c, "name", "")) == col_id {
+      col = c
+      break
+    }
+  }
+  if not has(col, "id") {
+    return {ok: false, error: "Collection not found: {col_id}"}
+  }
+
+  mut reqs = []
+  collect_runnable_requests(get(col, "items", []), folder_id, folder_id == "", &reqs)
+  if type(selected_ids) == "List" and len(selected_ids) > 0 {
+    reqs = reqs.filter(fn(r) => str(get(r, "id", "")) in selected_ids)
+  }
+  if len(reqs) == 0 {
+    return {ok: false, error: "No runnable requests in selection"}
+  }
+
+  mut data_rows = get(opts, "dataRows", [])
+  if type(data_rows) != "List" or len(data_rows) == 0 {
+    imut raw_data = str(get(opts, "dataText", ""))
+    if raw_data.trim() != "" {
+      data_rows = parse_runner_data_input(raw_data)
+    }
+  }
+
+  mut iterations = Number(get(opts, "iterations", 1), 1)
+  if iterations < 1 { iterations = 1 }
+  if len(data_rows) > 0 and not has(opts, "iterations") {
+    iterations = len(data_rows)
+  }
+
+  imut t0 = now()
+  mut iter_results = []
+  mut total_reqs = 0
+  mut total_passed = 0
+  mut total_failed = 0
+  mut aborted = false
+
+  mut it_idx = 0
+  while it_idx < iterations and not aborted {
+    mut row_vars = {}
+    if len(data_rows) > 0 {
+      imut r_obj = data_rows[it_idx % len(data_rows)]
+      if type(r_obj) == "Object" { row_vars = r_obj }
+    }
+
+    mut step_results = []
+    mut ri = 0
+    mut hop_guard = 0
+    while ri < len(reqs) and hop_guard < 200 {
+      hop_guard += 1
+      imut req = reqs[ri]
+      if total_reqs > 0 and delay_ms > 0 {
+        sleep(delay_ms / 1000.0)
+      }
+      imut resp = execute_request_sync(&ws, prefs, req, str(col.id), it_idx, iterations, row_vars)
+      total_reqs += 1
+
+      imut tests = get(resp, "tests", [])
+      mut p_cnt = 0
+      mut f_cnt = 0
+      for t in tests {
+        if get(t, "passed", false) { p_cnt += 1; total_passed += 1 }
+        else { f_cnt += 1; total_failed += 1 }
+      }
+      if not get(resp, "ok", false) and len(tests) == 0 {
+        f_cnt += 1
+        total_failed += 1
+      }
+
+      step_results.push({
+        requestId: str(get(req, "id", "")),
+        requestName: str(get(req, "name", "")),
+        method: str(get(req, "method", "GET")),
+        url: str(get(get(resp, "sentRequest", {}), "url", get(req, "url", ""))),
+        status: Number(get(resp, "status", 0), 0),
+        statusText: str(get(resp, "statusText", "")),
+        durationMs: Number(get(get(resp, "timings", {}), "totalMs", 0), 0),
+        sizeBytes: Number(get(get(resp, "sizes", {}), "bodyBytes", 0), 0),
+        tests: tests,
+        passed: p_cnt,
+        failed: f_cnt,
+        error: str(get(resp, "error", ""))
+      })
+
+      if bail and f_cnt > 0 {
+        aborted = true
+        break
+      }
+
+      imut nxt = str(get(resp, "nextRequest", ""))
+      if nxt == "__STOP__" {
+        break
+      } else if nxt != "" {
+        mut jump_idx = -1
+        mut k = 0
+        while k < len(reqs) {
+          if str(get(reqs[k], "name", "")) == nxt or str(get(reqs[k], "id", "")) == nxt {
+            jump_idx = k
+            break
+          }
+          k += 1
+        }
+        if jump_idx >= 0 {
+          ri = jump_idx
+          continue
+        }
+      }
+      ri += 1
+    }
+
+    iter_results.push({
+      iteration: it_idx + 1,
+      data: row_vars,
+      steps: step_results
+    })
+    it_idx += 1
+  }
+
+  imut total_ms = (now() - t0) * 1000.0
+  return {
+    ok: true,
+    collectionId: str(col.id),
+    collectionName: str(get(col, "name", "")),
+    iterations: len(iter_results),
+    totalRequests: total_reqs,
+    passedTests: total_passed,
+    failedTests: total_failed,
+    allPassed: total_failed == 0,
+    totalDurationMs: total_ms,
+    results: iter_results
+  }
+}

@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FF7A3D"/>
+      <stop offset="52%" stop-color="#FF5533"/>
+      <stop offset="100%" stop-color="#D9386A"/>
+    </linearGradient>
+    <linearGradient id="coreGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#141824"/>
+      <stop offset="100%" stop-color="#0D1017"/>
+    </linearGradient>
+    <linearGradient id="boltGrad" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#FF6C37"/>
+      <stop offset="100%" stop-color="#FFB347"/>
+    </linearGradient>
+  </defs>
+  <!-- macOS Big Sur / Sequoia Rounded Squircle Outer Rim -->
+  <rect x="64" y="64" width="896" height="896" rx="210" ry="210" fill="url(#bgGrad)"/>
+  <!-- Deep Lube Dark Core -->
+  <rect x="112" y="112" width="800" height="800" rx="172" ry="172" fill="url(#coreGrad)"/>
+  <!-- Crisp Vector Paper-Plane / API Dispatch Glyph -->
+  <path d="M258 504 L754 276 C772 268 790 286 782 304 L554 800 C545 820 516 818 510 797 L454 604 L628 430 L424 574 L261 548 C240 542 238 513 258 504 Z" fill="url(#boltGrad)"/>
+  <!-- Telemetry / Status 200 Pulse Node -->
+  <circle cx="316" cy="332" r="46" fill="#22C55E"/>
+</svg>

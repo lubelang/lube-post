@@ -1,0 +1,203 @@
+// cli.lube - Command-Line Argument Parser & Headless Newman-Compatible Runner (`lpost run ...`)
+import fs
+import sys
+import lpost_os
+import "state"
+import "importers"
+import "runner"
+
+fn parse_cli_args(raw_args: List): Object {
+  mut opts = {
+    mode: "gui",
+    dev: false,
+    web_only: false,
+    port: 0,
+    paths: [],
+    collection: "",
+    environment: "",
+    data_file: "",
+    iterations: 1,
+    has_iterations: false,
+    delay_ms: 0,
+    bail: false,
+    json_out: false
+  }
+
+  mut i = 0
+  while i < len(raw_args) {
+    imut a = str(raw_args[i])
+    if a == "-v" or a == "--version" {
+      opts["mode"] = "version"
+      i += 1
+    } else if a == "-h" or a == "--help" {
+      opts["mode"] = "help"
+      i += 1
+    } else if a == "-s" or a == "--status" {
+      opts["mode"] = "status"
+      i += 1
+    } else if a == "--dev" or a == "--hot" {
+      opts["dev"] = true
+      i += 1
+    } else if a == "--web" {
+      opts["web_only"] = true
+      i += 1
+    } else if a == "--port" and i + 1 < len(raw_args) {
+      opts["port"] = Number(raw_args[i + 1], 0)
+      i += 2
+    } else if a == "run" and i == 0 {
+      opts["mode"] = "run"
+      i += 1
+      if i < len(raw_args) and not str(raw_args[i]).starts_with("-") {
+        opts["collection"] = str(raw_args[i])
+        i += 1
+      }
+    } else if opts.mode == "run" and (a == "-e" or a == "--environment") and i + 1 < len(raw_args) {
+      opts["environment"] = str(raw_args[i + 1])
+      i += 2
+    } else if opts.mode == "run" and (a == "-d" or a == "--iteration-data") and i + 1 < len(raw_args) {
+      opts["data_file"] = str(raw_args[i + 1])
+      i += 2
+    } else if opts.mode == "run" and (a == "-n" or a == "--iteration-count") and i + 1 < len(raw_args) {
+      opts["iterations"] = Number(raw_args[i + 1], 1)
+      opts["has_iterations"] = true
+      i += 2
+    } else if opts.mode == "run" and a == "--delay-request" and i + 1 < len(raw_args) {
+      opts["delay_ms"] = Number(raw_args[i + 1], 0)
+      i += 2
+    } else if opts.mode == "run" and a == "--bail" {
+      opts["bail"] = true
+      i += 1
+    } else if opts.mode == "run" and (a == "--json" or a == "-r") {
+      opts["json_out"] = true
+      i += 1
+    } else if not a.starts_with("-") {
+      if opts.mode == "run" and opts.collection == "" {
+        opts["collection"] = a
+      } else {
+        opts.paths.push(a)
+      }
+      i += 1
+    } else {
+      i += 1
+    }
+  }
+  return opts
+}
+
+fn print_cli_version() {
+  print("Lube Post (lpost) {LPOST_VERSION} (lube-c99-native)")
+}
+
+fn print_cli_help() {
+  print("Lube Post (lpost) v{LPOST_VERSION} — 100% Native API Client & Headless Collection Runner")
+  print("")
+  print("Usage:")
+  print("  lpost [collection.json]                    Open Lube Post native desktop workbench")
+  print("  lpost run <collection.json|name> [options] Run collection & pm.* tests headlessly (Newman CLI parity)")
+  print("  lpost --web [--port 19450]                 Serve workbench UI in any browser")
+  print("  lpost --status                             Show workspace & runtime diagnostics")
+  print("  lpost --version                            Print version")
+  print("")
+  print("Runner Options:")
+  print("  -e, --environment <file|name>              Postman environment JSON file or saved environment name")
+  print("  -d, --iteration-data <file.json|file.csv>  Data file for data-driven iterations")
+  print("  -n, --iteration-count <num>                Number of iterations to execute")
+  print("  --delay-request <ms>                       Delay in milliseconds between requests")
+  print("  --bail                                     Stop immediately on first test failure")
+  print("  --json                                     Emit machine-readable JSON run summary")
+}
+
+fn print_cli_status() {
+  imut ws = load_workspace_state()
+  print("Version:        Lube Post {LPOST_VERSION} (pure C99 + Lube)")
+  print("Engine:         libcurl HTTP/2 + Foundation WebSocket + JavaScriptCore pm.* Sandbox")
+  print("Data Directory: {lpost_home_dir()}")
+  print("Collections:    {len(ws.collections)}")
+  print("Environments:   {len(ws.environments)}")
+  print("Cookie Jar:     {len(ws.cookies)} stored cookies")
+  print("History:        {len(ws.history)} recorded calls")
+}
+
+fn execute_cli_runner(opts: Object): Number {
+  if opts.collection == "" {
+    print("Error: 'lpost run' requires a collection file path or saved collection name.")
+    return 1
+  }
+  mut ws = load_workspace_state()
+  imut prefs = load_preferences()
+
+  mut target_col_id = opts.collection
+  if fs.exists(opts.collection) {
+    imut raw_col = read_file(opts.collection)
+    imut imp = auto_import_payload(raw_col)
+    if not get(imp, "ok", false) or str(get(imp, "kind", "")) != "collection" {
+      print("Error importing collection '{opts.collection}': " + str(get(imp, "error", "invalid format")))
+      return 1
+    }
+    ws.collections.push(imp.collection)
+    target_col_id = str(imp.collection.id)
+  }
+
+  if opts.environment != "" {
+    if fs.exists(opts.environment) {
+      imut raw_env = read_file(opts.environment)
+      imut eimp = auto_import_payload(raw_env)
+      if get(eimp, "ok", false) and str(get(eimp, "kind", "")) == "environment" {
+        ws.environments.push(eimp.environment)
+        ws["activeEnvironmentId"] = str(eimp.environment.id)
+      }
+    } else {
+      for env in ws.environments {
+        if str(get(env, "name", "")) == opts.environment or str(get(env, "id", "")) == opts.environment {
+          ws["activeEnvironmentId"] = str(env.id)
+        }
+      }
+    }
+  }
+
+  mut data_txt = ""
+  if opts.data_file != "" and fs.exists(opts.data_file) {
+    data_txt = read_file(opts.data_file)
+  }
+
+  mut run_opts = {
+    collectionId: target_col_id,
+    delayMs: opts.delay_ms,
+    bail: opts.bail,
+    dataText: data_txt
+  }
+  if opts.has_iterations {
+    run_opts["iterations"] = opts.iterations
+  }
+
+  imut summary = run_collection_suite(&ws, prefs, run_opts)
+  if not get(summary, "ok", false) {
+    print("Runner error: " + str(get(summary, "error", "unknown")))
+    return 1
+  }
+
+  if opts.json_out {
+    print(lpost_os.json_stringify(summary, true))
+  } else {
+    print("lpost run — " + str(summary.collectionName))
+    print("================================================================")
+    for it_res in summary.results {
+      print("Iteration " + str(it_res.iteration) + ":")
+      for st in it_res.steps {
+        print("  -> [" + st.method + "] " + st.requestName + " (" + str(st.status) + " " + st.statusText + ", " + str(int(st.durationMs)) + " ms)")
+        for t in st.tests {
+          if get(t, "passed", false) {
+            print("     [PASS] " + str(t.name))
+          } else {
+            print("     [FAIL] " + str(t.name) + " — " + str(get(t, "error", "")))
+          }
+        }
+      }
+    }
+    print("----------------------------------------------------------------")
+    print("Iterations: " + str(summary.iterations) + " | Requests: " + str(summary.totalRequests) +
+          " | Assertions: " + str(summary.passedTests) + " passed, " + str(summary.failedTests) + " failed" +
+          " | Duration: " + str(int(summary.totalDurationMs)) + " ms")
+  }
+  return get(summary, "allPassed", false) and 0 or 1
+}

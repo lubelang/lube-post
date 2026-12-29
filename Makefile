@@ -48,7 +48,11 @@ plugins/lpost_os$(PLUGIN_EXT): src/c/lpost_os.c | plugins
 	$(CC) $(CFLAGS) $(PLUGIN_FLAGS) -I$(LUBE_DIR)/src -o $@ $< $(OS_LIBS)
 
 build: plugin sync-plugins
-	LUBE_PLUGINS="plugins" LUBE_SRC="$(LUBE_DIR)/src" $(LUBE) --build --small src/main.lube -o lpost$(EXE)
+	rm -rf .build_plugins && mkdir -p .build_plugins
+	cp -f plugins/*$(PLUGIN_EXT) .build_plugins/
+	rm -f plugins/lpost_os$(PLUGIN_EXT)
+	LUBE_PLUGINS=".build_plugins" LUBE_SRC="$(LUBE_DIR)/src" $(LUBE) --build --small src/main.lube -o lpost$(EXE)
+	rm -rf .build_plugins
 	chmod +x lpost$(EXE)
 
 app: build

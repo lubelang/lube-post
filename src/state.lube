@@ -3,7 +3,7 @@ import fs
 import sys
 import lpost_os
 
-imut LPOST_VERSION = "0.1.0"
+imut LPOST_VERSION = "0.1.1"
 
 fn lpost_home_dir(): str {
   imut custom = sys.env("LPOST_DATA_DIR", "")

@@ -1,5 +1,5 @@
 # Lube Post (lpost) - 100% Postman Public Feature Recreation in Lube + Pure C99
-VERSION  := 0.1.0
+VERSION  := 0.1.1
 LUBE_DIR ?= /Volumes/1tb_External/dev/lube
 LUBE      = $(LUBE_DIR)/lube$(EXE)
 CC       ?= cc
@@ -52,6 +52,7 @@ build: plugin sync-plugins
 	cp -f plugins/*$(PLUGIN_EXT) .build_plugins/
 	rm -f plugins/lpost_os$(PLUGIN_EXT)
 	LUBE_PLUGINS=".build_plugins" LUBE_SRC="$(LUBE_DIR)/src" $(LUBE) --build --small src/main.lube -o lpost$(EXE)
+	cp -f .build_plugins/lpost_os$(PLUGIN_EXT) plugins/
 	rm -rf .build_plugins
 	chmod +x lpost$(EXE)
 
@@ -68,7 +69,7 @@ ifeq ($(UNAME),Darwin)
 	done
 	if [ -f resources/LubePost.icns ]; then cp -f resources/LubePost.icns "$(APP_BUNDLE)/Contents/Resources/LubePost.icns"; fi
 	rsync -a --delete ui "$(APP_BUNDLE)/Contents/Resources/app/"
-	if [ -d resources ]; then rsync -a --delete resources "$(APP_BUNDLE)/Contents/Resources/app/"; fi
+	if [ -d resources ]; then rsync -a --delete --exclude='*.icns' resources "$(APP_BUNDLE)/Contents/Resources/app/" && ln -sf ../../LubePost.icns "$(APP_BUNDLE)/Contents/Resources/app/resources/LubePost.icns"; fi
 	@printf '%s\n' \
 		'#!/bin/sh' \
 		'set -e' \

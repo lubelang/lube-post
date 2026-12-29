@@ -11,15 +11,21 @@ REQ_PLUGINS := fs net sys lpost_os
 
 UNAME := $(shell uname -s 2>/dev/null)
 ARCH  := $(shell uname -m 2>/dev/null)
+EXE   :=
 ifeq ($(UNAME),Darwin)
   CFLAGS       += -fblocks
   PLUGIN_EXT   := .dylib
   PLUGIN_FLAGS := -dynamiclib -Wl,-undefined,dynamic_lookup
   OS_LIBS      := -framework AppKit -framework WebKit -framework Foundation -framework JavaScriptCore -lcurl
+else ifneq (,$(filter MINGW% MSYS% CYGWIN%,$(UNAME)))
+  EXE          := .exe
+  PLUGIN_EXT   := .dll
+  PLUGIN_FLAGS := -shared -static-libgcc
+  OS_LIBS      := -lcurl -lcrypto -lpthread -lws2_32
 else
   PLUGIN_EXT   := .so
   PLUGIN_FLAGS := -shared -fPIC
-  OS_LIBS      := -lcurl -lpthread
+  OS_LIBS      := -lcurl -lcrypto -lpthread -lm
 endif
 
 .PHONY: all plugin sync-plugins build app dist install uninstall hot clean
@@ -42,8 +48,8 @@ plugins/lpost_os$(PLUGIN_EXT): src/c/lpost_os.c | plugins
 	$(CC) $(CFLAGS) $(PLUGIN_FLAGS) -I$(LUBE_DIR)/src -o $@ $< $(OS_LIBS)
 
 build: plugin sync-plugins
-	LUBE_PLUGINS="$(CURDIR)/plugins:$(LUBE_DIR)/plugins" LUBE_SRC="$(LUBE_DIR)/src" $(LUBE) --build --small src/main.lube -o lpost
-	chmod +x lpost
+	LUBE_PLUGINS="plugins" LUBE_SRC="$(LUBE_DIR)/src" $(LUBE) --build --small src/main.lube -o lpost$(EXE)
+	chmod +x lpost$(EXE)
 
 app: build
 ifeq ($(UNAME),Darwin)

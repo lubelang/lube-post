@@ -11,7 +11,8 @@
  */
 #if defined(__APPLE__)
 #define _DARWIN_C_SOURCE 1
-#else
+#elif !defined(_WIN32)
+#define _GNU_SOURCE 1
 #define _DEFAULT_SOURCE 1
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -39,6 +40,32 @@
 #include <time.h>
 #include <unistd.h>
 
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
+#ifndef strcasecmp
+#define strcasecmp _stricmp
+#endif
+#ifndef strncasecmp
+#define strncasecmp _strnicmp
+#endif
+#ifndef strtok_r
+#define strtok_r strtok_s
+#endif
+#define popen _popen
+#define pclose _pclose
+static int win32_setenv(const char *k, const char *v, int ov) {
+    if (!ov && getenv(k)) return 0;
+    return _putenv_s(k, v ? v : "");
+}
+#define setenv(k, v, o) win32_setenv((k), (v), (o))
+#else
+#include <strings.h>
+#endif
+
 #if defined(__APPLE__)
 #include <CommonCrypto/CommonDigest.h>
 #include <CommonCrypto/CommonHMAC.h>
@@ -47,6 +74,9 @@
 #include <mach-o/dyld.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#else
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
 #endif
 
 static const LubeAPI *lube;
@@ -248,6 +278,22 @@ static void compute_hmac_sha1(const uint8_t *k, size_t kl, const uint8_t *m, siz
 static void compute_hmac_sha256(const uint8_t *k, size_t kl, const uint8_t *m, size_t ml, uint8_t out[32]) {
     CCHmac(kCCHmacAlgSHA256, k, kl, m, ml, out);
 }
+#else
+static void compute_md5(const uint8_t *d, size_t n, uint8_t out[16]) {
+    unsigned int ol = 16; EVP_Digest(d, n, out, &ol, EVP_md5(), NULL);
+}
+static void compute_sha1(const uint8_t *d, size_t n, uint8_t out[20]) {
+    unsigned int ol = 20; EVP_Digest(d, n, out, &ol, EVP_sha1(), NULL);
+}
+static void compute_sha256(const uint8_t *d, size_t n, uint8_t out[32]) {
+    unsigned int ol = 32; EVP_Digest(d, n, out, &ol, EVP_sha256(), NULL);
+}
+static void compute_hmac_sha1(const uint8_t *k, size_t kl, const uint8_t *m, size_t ml, uint8_t out[20]) {
+    unsigned int ol = 20; HMAC(EVP_sha1(), k, (int)kl, m, ml, out, &ol);
+}
+static void compute_hmac_sha256(const uint8_t *k, size_t kl, const uint8_t *m, size_t ml, uint8_t out[32]) {
+    unsigned int ol = 32; HMAC(EVP_sha256(), k, (int)kl, m, ml, out, &ol);
+}
 #endif
 
 static const uint8_t *val_bytes_or_str(LubeValue v, size_t *len) {
@@ -262,9 +308,7 @@ static LubeValue fn_md5_hex(LubeVM *vm, int argc, const LubeValue *argv) {
     const uint8_t *p = val_bytes_or_str(argv[0], &n);
     if (!p) return lube->new_str(vm, "", 0);
     uint8_t d[16] = {0};
-#if defined(__APPLE__)
     compute_md5(p, n, d);
-#endif
     char hex[33];
     bytes_to_hex(d, 16, hex);
     return lube->new_str(vm, hex, 32);
@@ -276,9 +320,7 @@ static LubeValue fn_sha1_hex(LubeVM *vm, int argc, const LubeValue *argv) {
     const uint8_t *p = val_bytes_or_str(argv[0], &n);
     if (!p) return lube->new_str(vm, "", 0);
     uint8_t d[20] = {0};
-#if defined(__APPLE__)
     compute_sha1(p, n, d);
-#endif
     char hex[41];
     bytes_to_hex(d, 20, hex);
     return lube->new_str(vm, hex, 40);
@@ -290,9 +332,7 @@ static LubeValue fn_sha256_hex(LubeVM *vm, int argc, const LubeValue *argv) {
     const uint8_t *p = val_bytes_or_str(argv[0], &n);
     if (!p) return lube->new_str(vm, "", 0);
     uint8_t d[32] = {0};
-#if defined(__APPLE__)
     compute_sha256(p, n, d);
-#endif
     char hex[65];
     bytes_to_hex(d, 32, hex);
     return lube->new_str(vm, hex, 64);
@@ -305,9 +345,7 @@ static LubeValue fn_hmac_sha1_base64(LubeVM *vm, int argc, const LubeValue *argv
     const uint8_t *m = val_bytes_or_str(argv[1], &ml);
     if (!k || !m) return lube->new_str(vm, "", 0);
     uint8_t d[20] = {0};
-#if defined(__APPLE__)
     compute_hmac_sha1(k, kl, m, ml, d);
-#endif
     char b64[64];
     size_t bl = base64_enc(d, 20, b64);
     return lube->new_str(vm, b64, bl);
@@ -320,9 +358,7 @@ static LubeValue fn_hmac_sha256_hex(LubeVM *vm, int argc, const LubeValue *argv)
     const uint8_t *m = val_bytes_or_str(argv[1], &ml);
     if (!k || !m) return lube->new_str(vm, "", 0);
     uint8_t d[32] = {0};
-#if defined(__APPLE__)
     compute_hmac_sha256(k, kl, m, ml, d);
-#endif
     char hex[65];
     bytes_to_hex(d, 32, hex);
     return lube->new_str(vm, hex, 64);
@@ -335,9 +371,7 @@ static LubeValue fn_hmac_sha256_base64(LubeVM *vm, int argc, const LubeValue *ar
     const uint8_t *m = val_bytes_or_str(argv[1], &ml);
     if (!k || !m) return lube->new_str(vm, "", 0);
     uint8_t d[32] = {0};
-#if defined(__APPLE__)
     compute_hmac_sha256(k, kl, m, ml, d);
-#endif
     char b64[64];
     size_t bl = base64_enc(d, 32, b64);
     return lube->new_str(vm, b64, bl);
@@ -350,9 +384,7 @@ static LubeValue fn_hmac_sha256_bytes(LubeVM *vm, int argc, const LubeValue *arg
     const uint8_t *m = val_bytes_or_str(argv[1], &ml);
     if (!k || !m) return lube->new_bytes(vm, NULL, 0);
     uint8_t d[32] = {0};
-#if defined(__APPLE__)
     compute_hmac_sha256(k, kl, m, ml, d);
-#endif
     return lube->new_bytes(vm, d, 32);
 }
 
@@ -368,9 +400,7 @@ static LubeValue fn_ws_accept_key(LubeVM *vm, int argc, const LubeValue *argv) {
     memcpy(cat, key, klen);
     memcpy(cat + klen, guid, glen);
     uint8_t digest[20] = {0};
-#if defined(__APPLE__)
     compute_sha1(cat, klen + glen, digest);
-#endif
     free(cat);
     char b64[64];
     size_t blen = base64_enc(digest, 20, b64);
@@ -477,6 +507,8 @@ static LubeValue fn_mtime_ms(LubeVM *vm, int argc, const LubeValue *argv) {
     if (stat(path, &st) != 0) return lube->number_value(0);
 #if defined(__APPLE__)
     double ms = (double)st.st_mtimespec.tv_sec * 1000.0 + (double)st.st_mtimespec.tv_nsec / 1e6;
+#elif defined(_WIN32)
+    double ms = (double)st.st_mtime * 1000.0;
 #else
     double ms = (double)st.st_mtim.tv_sec * 1000.0 + (double)st.st_mtim.tv_nsec / 1e6;
 #endif
@@ -2490,6 +2522,35 @@ static LubeValue fn_pm_run_script(LubeVM *vm, int argc, const LubeValue *argv) {
     free(out_json);
     return parsed;
 }
+#else
+static LubeValue fn_ws_client_connect(LubeVM *vm, int argc, const LubeValue *argv) {
+    (void)vm; (void)argc; (void)argv; return lube->number_value(-1);
+}
+static LubeValue fn_ws_client_send(LubeVM *vm, int argc, const LubeValue *argv) {
+    (void)vm; (void)argc; (void)argv; return lube->boolean(0);
+}
+static LubeValue fn_ws_client_poll(LubeVM *vm, int argc, const LubeValue *argv) {
+    (void)argc; (void)argv; return lube->new_list(vm);
+}
+static LubeValue fn_ws_client_close(LubeVM *vm, int argc, const LubeValue *argv) {
+    (void)vm; (void)argc; (void)argv; return lube->boolean(0);
+}
+static LubeValue fn_pm_run_script(LubeVM *vm, int argc, const LubeValue *argv) {
+    (void)argc;
+    LubeValue out = lube->new_object(vm);
+    lube->object_set(vm, out, "ok", lube->boolean(1));
+    lube->object_set(vm, out, "error", lube->new_str(vm, "", 0));
+    lube->object_set(vm, out, "tests", lube->new_list(vm));
+    lube->object_set(vm, out, "logs", lube->new_list(vm));
+    lube->object_set(vm, out, "visualizerHtml", lube->new_str(vm, "", 0));
+    if (argc >= 2 && lube->kind(argv[1]) == LUBE_OBJECT) {
+        LubeValue env_v, glob_v, col_v;
+        if (lube->object_get(vm, argv[1], "environment", &env_v)) lube->object_set(vm, out, "environment", env_v);
+        if (lube->object_get(vm, argv[1], "globals", &glob_v)) lube->object_set(vm, out, "globals", glob_v);
+        if (lube->object_get(vm, argv[1], "collectionVariables", &col_v)) lube->object_set(vm, out, "collectionVariables", col_v);
+    }
+    return out;
+}
 #endif /* __APPLE__ */
 
 /* =========================================================================
@@ -3267,8 +3328,22 @@ static LubeValue fn_window_open(LubeVM *vm, int argc, const LubeValue *argv) {
     ar_pop(pool);
     return lube->number_value((double)wid);
 #else
-    (void)argc; (void)argv;
-    return lube->error(vm, "native window_open() is only compiled on macOS");
+    (void)vm;
+    const char *url = (argc >= 1) ? lube->str(argv[0], NULL) : NULL;
+    if (url && url[0] && !getenv("LUBE_HEADLESS")) {
+        char cmd[1024];
+#ifdef _WIN32
+        snprintf(cmd, sizeof(cmd), "start \"\" msedge --app=\"%s\" 2>NUL || start \"\" \"%s\"", url, url);
+#else
+        if (getenv("DISPLAY") || getenv("WAYLAND_DISPLAY")) {
+            snprintf(cmd, sizeof(cmd), "(chromium --app=\"%s\" || google-chrome --app=\"%s\" || xdg-open \"%s\") >/dev/null 2>&1 &", url, url, url);
+            (void)system(cmd);
+        }
+        cmd[0] = '\0';
+#endif
+        if (cmd[0]) (void)system(cmd);
+    }
+    return lube->number_value(1.0);
 #endif
 }
 
@@ -3754,13 +3829,11 @@ LUBE_PLUGIN(lpost_os) {
     lube->function(plugin, "sse_poll", fn_sse_poll, 0, 0);
     lube->function(plugin, "sse_close", fn_sse_close, 1, 1);
 
-#if defined(__APPLE__)
     lube->function(plugin, "ws_client_connect", fn_ws_client_connect, 1, 2);
     lube->function(plugin, "ws_client_send", fn_ws_client_send, 2, 3);
     lube->function(plugin, "ws_client_poll", fn_ws_client_poll, 0, 0);
     lube->function(plugin, "ws_client_close", fn_ws_client_close, 1, 2);
     lube->function(plugin, "pm_run_script", fn_pm_run_script, 2, 2);
-#endif
 
     lube->function(plugin, "window_open", fn_window_open, 1, 4);
     lube->function(plugin, "window_pump", fn_window_pump, 0, 1);

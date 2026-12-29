@@ -1,11 +1,11 @@
 # Lube Post (lpost) - 100% Postman Public Feature Recreation in Lube + Pure C99
 VERSION  := 0.1.0
 LUBE_DIR ?= /Volumes/1tb_External/dev/lube
-LUBE     := $(LUBE_DIR)/lube
+LUBE      = $(LUBE_DIR)/lube$(EXE)
 CC       ?= cc
 CFLAGS   ?= -O2 -std=c99 -Wall -Wextra -Wno-unused-parameter
 
-APP_BUNDLE := /Applications/Lube Post.app
+APP_BUNDLE ?= /Applications/Lube Post.app
 LSREGISTER := /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 REQ_PLUGINS := fs net sys lpost_os
 

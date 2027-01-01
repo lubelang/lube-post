@@ -1,5 +1,5 @@
 # Lube Post (lpost) - 100% Postman Public Feature Recreation in Lube + Pure C99
-VERSION  := 0.1.1
+VERSION  := 0.1.2
 LUBE_DIR ?= /Volumes/1tb_External/dev/lube
 LUBE      = $(LUBE_DIR)/lube$(EXE)
 CC       ?= cc
